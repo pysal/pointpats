@@ -148,35 +148,154 @@ def _hull_to_poly(hull_prepared):
     )
 
 
-def _isotropic_weights(coordinates, poly, support):
-    """Per-point exact arc-fraction weights for Ripley's isotropic K correction.
+# Upper bound on circle-edge pairs handled at once by _circle_fraction_inside.
+# About 20 float64 intermediates of this length are alive at once, so peak
+# memory stays near 10 MB however many circles or window vertices there are.
+_CIRCLE_CHUNK_ELEMENTS = 50_000
 
-    For each point i and radius r, w_i(r) = 2πr / arc_inside, where arc_inside is
-    the total length of the circle circumference (radius r, centred at i) that lies
-    inside poly. Points whose full circle is inside the window get w=1.
+
+# Tolerance on the edge parameter t when intersecting circles with edges.
+_T_TOL = 1e-9
+
+# Metric names whose distances are Euclidean, as the isotropic correction needs.
+_EUCLIDEAN_METRICS = ("euclidean", "l2", "minkowski")
+
+
+def _circle_fraction_inside(centres, radii, poly):
+    """Exact fraction of each circle's circumference lying inside `poly`.
+
+    For circle k (centre ``centres[k]``, radius ``radii[k]``) the circle is cut
+    at its intersections with the polygon's edges (holes included); each
+    resulting arc is inside or outside as a whole, decided by its midpoint.
+
+    Only edges whose bounding box overlaps the circle's bounding box can cross
+    it, so an STRtree over the edges supplies the candidate circle-edge pairs.
+    These are processed in chunks of whole circles holding at most
+    ``_CIRCLE_CHUNK_ELEMENTS`` pairs (a single circle may exceed it) to bound
+    memory.
+
+    Returns an array of fractions in [0, 1], shaped like ``radii``.
     """
-    n = len(coordinates)
+    centres = numpy.asarray(centres, dtype=float).reshape(-1, 2)
+    radii = numpy.asarray(radii, dtype=float).ravel()
+    rings = [numpy.asarray(poly.exterior.coords)] + [
+        numpy.asarray(ring.coords) for ring in poly.interiors
+    ]
+    seg_a = numpy.vstack([ring[:-1] for ring in rings])  # (E, 2)
+    seg_b = numpy.vstack([ring[1:] for ring in rings])
+    keep = (seg_a != seg_b).any(axis=1)  # drop zero-length edges
+    seg_a, seg_b = seg_a[keep], seg_b[keep]
+
+    tree = shapely.STRtree(shapely.linestrings(numpy.stack([seg_a, seg_b], axis=1)))
+    lo, hi = centres - radii[:, None], centres + radii[:, None]
+    circ, edge = tree.query(shapely.box(lo[:, 0], lo[:, 1], hi[:, 0], hi[:, 1]))
+    order = numpy.argsort(circ, kind="stable")
+    circ, edge = circ[order], edge[order]
+    pair_end = numpy.cumsum(numpy.bincount(circ, minlength=len(radii)))
+
+    fraction = numpy.empty(len(radii))
+    first = 0
+    while first < len(radii):
+        pair_start = pair_end[first - 1] if first else 0
+        stop = numpy.searchsorted(
+            pair_end, pair_start + _CIRCLE_CHUNK_ELEMENTS, side="right"
+        )
+        stop = min(max(stop, first + 1), len(radii))
+        pairs = slice(pair_start, pair_end[stop - 1])
+        fraction[first:stop] = _circle_fraction_inside_chunk(
+            centres[first:stop],
+            radii[first:stop],
+            circ[pairs] - first,
+            seg_a[edge[pairs]],
+            seg_b[edge[pairs]] - seg_a[edge[pairs]],
+            poly,
+        )
+        first = stop
+    return fraction
+
+
+def _circle_fraction_inside_chunk(centres, radii, circ, seg_a, seg_ab, poly):
+    """`_circle_fraction_inside` for one chunk of circles.
+
+    ``circ[m]`` is the (chunk-local) circle of candidate pair m, whose edge
+    starts at ``seg_a[m]`` with direction ``seg_ab[m]``.
+    """
+    n_circ = len(radii)
+    # Intersections of circle and edge: |a + t*ab - c|^2 = rho^2, 0 <= t <= 1.
+    f = seg_a - centres[circ]
+    qa = (seg_ab**2).sum(axis=1)
+    qb = 2.0 * (f * seg_ab).sum(axis=1)
+    qc = (f**2).sum(axis=1) - radii[circ] ** 2
+    disc = qb**2 - 4.0 * qa * qc
+    root = numpy.sqrt(numpy.maximum(disc, 0.0))
+    hit_circ, hit_ang = [], []
+    for sign in (-1.0, 1.0):
+        t = (-qb + sign * root) / (2.0 * qa)
+        # A crossing at a vertex lies at t = 1 on one edge and t = 0 on the
+        # next; rounding can push it just outside [0, 1] on both, losing it.
+        # Accept a small tolerance: an extra (duplicate or spurious) cut only
+        # splits an arc in two, which never changes the fraction, whereas a
+        # missed cut misclassifies a whole arc.
+        hit = (disc >= 0) & (t >= -_T_TOL) & (t <= 1 + _T_TOL)
+        px = f[hit, 0] + t[hit] * seg_ab[hit, 0]
+        py = f[hit, 1] + t[hit] * seg_ab[hit, 1]
+        hit_circ.append(circ[hit])
+        hit_ang.append(numpy.arctan2(py, px))
+    cid = numpy.concatenate(hit_circ)
+    ang = numpy.concatenate(hit_ang)
+    order = numpy.lexsort((ang, cid))  # by circle, then angle around it
+    cid, ang = cid[order], ang[order]
+    n_cuts = numpy.bincount(cid, minlength=n_circ)
+
+    fraction = numpy.empty(n_circ)
+    # Circles that never meet the boundary are entirely inside or outside.
+    uncut = n_cuts == 0
+    if uncut.any():
+        probe_x = centres[uncut, 0] + radii[uncut]
+        fraction[uncut] = shapely.contains_xy(poly, probe_x, centres[uncut, 1])
+    cut = ~uncut
+    if cut.any():
+        # Arc k runs from crossing k to the next crossing on the same circle;
+        # a circle's last arc wraps round to its first crossing + 2*pi.
+        group_start = numpy.cumsum(n_cuts) - n_cuts
+        k = numpy.arange(len(ang))
+        last = k == group_start[cid] + n_cuts[cid] - 1
+        nxt = numpy.where(last, group_start[cid], numpy.minimum(k + 1, len(ang) - 1))
+        span = ang[nxt] + numpy.where(last, 2.0 * numpy.pi, 0.0) - ang
+        mid = ang + span / 2.0
+        mx = centres[cid, 0] + radii[cid] * numpy.cos(mid)
+        my = centres[cid, 1] + radii[cid] * numpy.sin(mid)
+        inside = shapely.contains_xy(poly, mx, my)
+        arc_in = numpy.bincount(cid, weights=span * inside, minlength=n_circ)
+        fraction[cut] = arc_in[cut] / (2.0 * numpy.pi)
+    return fraction
+
+
+def _isotropic_pair_weights(
+    coordinates, poly, rows, cols, pair_distances, maxweight=100.0
+):
+    """Ripley's isotropic edge-correction weights for ordered point pairs.
+
+    For each unordered pair (i, j) at distance d, returns ``(e_ij, e_ji)`` where
+    ``e_ij = 1 / (fraction of the circle centred at x_i with radius d that lies
+    inside the window)``, capped at `maxweight` (as in spatstat's
+    ``edge.Ripley``). Circles that cannot reach the boundary (d <= distance from
+    the centre to the boundary) have weight 1 and need no geometry.
+    """
     shapely_pts = shapely.points(coordinates[:, 0], coordinates[:, 1])
     dist_to_boundary = shapely.distance(shapely_pts, poly.boundary)
-
-    weights = numpy.ones((n, len(support)))
-
-    for j, r in enumerate(support):
-        if r == 0:
-            continue
-        near = dist_to_boundary <= r
-        if not near.any():
-            continue
-        idx = numpy.where(near)[0]
-        circumference = 2 * numpy.pi * r
-        circles = shapely.buffer(shapely_pts[idx], r)
-        arc_inside = shapely.intersection(shapely.boundary(circles), poly)
-        arc_lengths = shapely.length(arc_inside)
-        weights[idx, j] = numpy.where(
-            arc_lengths > 0, circumference / arc_lengths, circumference
+    centres = numpy.concatenate([rows, cols])
+    radii = numpy.concatenate([pair_distances, pair_distances])
+    weights = numpy.ones(len(radii))
+    crosses = radii > dist_to_boundary[centres]
+    if crosses.any():
+        frac = _circle_fraction_inside(
+            coordinates[centres[crosses]], radii[crosses], poly
         )
-
-    return weights
+        with numpy.errstate(divide="ignore"):
+            weights[crosses] = numpy.minimum(1.0 / frac, maxweight)
+    n_pairs = len(pair_distances)
+    return weights[:n_pairs], weights[n_pairs:]
 
 
 def _translate_pair_weights(coordinates, poly, area, pair_mask=None):
@@ -902,10 +1021,14 @@ def k(
         * ``'border'``: reduced-sample (border) correction. Only points whose distance
           to the study window boundary exceeds r contribute as focal points.
           Alias for ``'erosion'``; the support is clipped to the erosion threshold.
-        * ``'isotropic'``: Ripley's exact isotropic correction. For each point i within
-          r of the boundary, w_i(r) = 2πr / arc_inside, where arc_inside is the
-          arc length of the circle of radius r centred at i that lies inside the
-          window, computed exactly via shapely. Points fully inside get w_i = 1.
+        * ``'isotropic'``: Ripley's isotropic correction. Each ordered pair (i, j)
+          with d_ij < r is weighted by e_ij = 1 / (fraction of the circle centred
+          at x_i with radius d_ij that lies inside the window), capped at 100 as
+          in spatstat; K(r) = area(W) / (n (n - 1)) * sum of e_ij. The fraction is
+          computed exactly from the circle's crossings with the window's edges
+          (holes count as outside). Requires Euclidean distances: a metric other
+          than 'euclidean' (or the aliases 'l2' and 'minkowski') raises
+          ValueError unless precomputed distances are given.
         * ``'translate'``: translation correction (Ohser & Stoyan 1981). For each pair
           (i, j) with d_ij < r, the weight is area(W)² / area(W ∩ (W + h_ij))
           where h_ij = x_j − x_i. Pairs whose translation keeps W fully inside
@@ -960,14 +1083,23 @@ def k(
                 edge_correction="border",
             )
             border_full[border_mask] = border_vals
-        _, k_iso = k(
-            coordinates_arr,
-            support=support_arr,
-            distances=distances_out,
-            metric=metric,
-            hull=poly,
-            edge_correction="isotropic",
-        )
+        if distances is None and metric not in _EUCLIDEAN_METRICS:
+            warnings.warn(
+                f"The isotropic correction requires Euclidean distances; with "
+                f"metric={metric!r} the isotropic field is NaN.",
+                UserWarning,
+                stacklevel=2,
+            )
+            k_iso = numpy.full(len(support_arr), numpy.nan)
+        else:
+            _, k_iso = k(
+                coordinates_arr,
+                support=support_arr,
+                distances=distances_out,
+                metric=metric,
+                hull=poly,
+                edge_correction="isotropic",
+            )
         _, k_tra = k(
             coordinates_arr,
             support=support_arr,
@@ -1080,42 +1212,32 @@ def k(
         return support, k_values
 
     if use_isotropic:
+        if upper_tri_distances is None and metric not in _EUCLIDEAN_METRICS:
+            raise ValueError(
+                "The isotropic correction weights pairs by circles in the plane, so "
+                f"it requires Euclidean distances; got metric={metric!r}. Use "
+                "metric='euclidean' or pass precomputed Euclidean distances."
+            )
         poly = _hull_to_poly(hull_prepared)
         area = _area(poly)
-        weights = _isotropic_weights(coordinates, poly, support)
-
-        k_values = numpy.zeros(len(support))
-
+        # Only pairs closer than the largest support value can contribute.
         if upper_tri_distances is not None:
             rows, cols = numpy.triu_indices(n, k=1)
-            for j_idx, r in enumerate(support):
-                if r == 0:
-                    continue
-                within_r = upper_tri_distances < r
-                count_i = numpy.zeros(n, dtype=numpy.int64)
-                numpy.add.at(count_i, rows[within_r], 1)
-                numpy.add.at(count_i, cols[within_r], 1)
-                k_values[j_idx] = (area / (n * (n - 1))) * (
-                    weights[:, j_idx] * count_i
-                ).sum()
+            close = upper_tri_distances < support.max()
+            rows, cols = rows[close], cols[close]
+            pair_d = upper_tri_distances[close]
         else:
-            tree = _build_best_tree(coordinates, metric)
-            for j_idx, r in enumerate(support):
-                if r == 0:
-                    continue
-                if hasattr(tree, "query_radius"):  # sklearn KDTree / BallTree
-                    count_i = tree.query_radius(coordinates, r, count_only=True) - 1
-                else:  # scipy KDTree
-                    count_i = (
-                        numpy.array(
-                            tree.query_ball_point(coordinates, r, return_length=True)
-                        )
-                        - 1
-                    )
-                k_values[j_idx] = (area / (n * (n - 1))) * (
-                    weights[:, j_idx] * count_i
-                ).sum()
-
+            pairs = spatial.cKDTree(coordinates).query_pairs(
+                support.max(), output_type="ndarray"
+            )
+            rows, cols = pairs[:, 0], pairs[:, 1]
+            pair_d = numpy.linalg.norm(coordinates[rows] - coordinates[cols], axis=1)
+        e_ij, e_ji = _isotropic_pair_weights(coordinates, poly, rows, cols, pair_d)
+        pair_w = e_ij + e_ji
+        # K(r) = |W| / (n (n - 1)) * sum over ordered pairs with d_ij < r of e_ij
+        k_values = numpy.array([pair_w[pair_d < r].sum() for r in support]) * (
+            area / (n * (n - 1))
+        )
         return support, k_values
 
     if use_translate:

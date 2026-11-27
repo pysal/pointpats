@@ -1978,3 +1978,251 @@ def test_k_scales_by_n_times_n_minus_one(edge_correction):
     n = len(coords)
     expected = [2 * (d < r).sum() * poly.area / (n * (n - 1)) for r in support]
     np.testing.assert_allclose(values, expected, rtol=1e-6)
+
+
+@pytest.mark.parametrize("window", ["rectangle", "lshape"])
+@pytest.mark.parametrize(
+    "edge_correction,key",
+    [
+        (None, "K_none"),
+        ("border", "K_border"),
+        ("isotropic", "K_iso"),
+        # Kest's translate weights for polygonal windows use a pixelised set
+        # covariance (~0.2% off); the reference uses exact polygon overlaps.
+        ("translate", "K_trans_exact"),
+    ],
+)
+def test_k_matches_spatstat(window, edge_correction, key):
+    coords, poly, ref = _spatstat_case(window)
+    support, kvals = k(coords, support=_R, hull=poly, edge_correction=edge_correction)
+    # "border" clips the support at the erosion threshold; compare what remains.
+    np.testing.assert_allclose(support, _R[: len(support)])
+    np.testing.assert_allclose(kvals, ref[key][: len(kvals)], rtol=1e-8, atol=1e-12)
+
+
+@pytest.mark.parametrize("window", ["rectangle", "lshape"])
+def test_l_isotropic_matches_spatstat(window):
+    coords, poly, ref = _spatstat_case(window)
+    _, lvals = l(coords, support=_R, hull=poly, edge_correction="isotropic")
+    np.testing.assert_allclose(lvals, np.sqrt(ref["K_iso"] / np.pi), rtol=1e-8)
+
+
+class TestCircleFractionInside:
+    """Exact arc fractions used by Ripley's isotropic correction."""
+
+    def _frac(self, centres, radii, poly):
+        from pointpats.distance_statistics import _circle_fraction_inside
+
+        return _circle_fraction_inside(np.asarray(centres, float), radii, poly)
+
+    def test_simple_cases_in_unit_square(self):
+        sq = box(0, 0, 1, 1)
+        frac = self._frac(
+            [[0.5, 0.5], [0.0, 0.0], [0.5, 0.0], [0.5, 0.5], [3.0, 3.0]],
+            np.array([0.2, 0.5, 0.3, 0.5, 0.1]),
+            sq,
+        )
+        # inside; quarter at a corner; half on an edge; tangent to all four
+        # edges (touching, so fully inside); entirely outside.
+        np.testing.assert_allclose(frac, [1.0, 0.25, 0.5, 1.0, 0.0], atol=1e-12)
+
+    def test_crossing_one_edge_matches_closed_form(self):
+        # Circle centred at distance h < r from a single edge: the outside arc
+        # subtends 2*arccos(h / r).
+        h, r = 0.3, 0.5
+        frac = self._frac([[5.0, h]], np.array([r]), box(0, 0, 10, 10))
+        np.testing.assert_allclose(frac, 1 - np.arccos(h / r) / np.pi, atol=1e-12)
+
+    def test_hole_is_outside(self):
+        holed = shapely.Polygon(
+            box(0, 0, 10, 10).exterior.coords, [box(4, 4, 6, 6).exterior.coords]
+        )
+        # Centre on the hole's left edge: the circle is half inside the hole.
+        frac = self._frac([[4.0, 5.0]], np.array([0.5]), holed)
+        np.testing.assert_allclose(frac, [0.5], atol=1e-12)
+        # A circle surrounding the hole without touching it is fully inside.
+        frac = self._frac([[5.0, 5.0]], np.array([2.0]), holed)
+        np.testing.assert_allclose(frac, [1.0], atol=1e-12)
+
+
+class TestIsotropicScaling:
+    """Memory-bounded circle fractions and Euclidean-only isotropic K."""
+
+    @staticmethod
+    def _many_sided_window(n_edges):
+        theta = np.linspace(0, 2 * np.pi, n_edges, endpoint=False)
+        return shapely.Polygon(np.column_stack([np.cos(theta), np.sin(theta)]) * 10)
+
+    @staticmethod
+    def _boundary_circles(n, rng):
+        # Centres near the rim so every circle crosses the boundary.
+        ang = rng.uniform(0, 2 * np.pi, n)
+        rad = rng.uniform(9.0, 9.9, n)
+        centres = np.column_stack([rad * np.cos(ang), rad * np.sin(ang)])
+        return centres, rng.uniform(0.5, 2.0, n)
+
+    def test_peak_memory_is_bounded_for_detailed_windows(self):
+        import tracemalloc
+
+        from pointpats.distance_statistics import _circle_fraction_inside
+
+        poly = self._many_sided_window(2048)
+        centres, radii = self._boundary_circles(1000, np.random.default_rng(0))
+        tracemalloc.start()
+        _circle_fraction_inside(centres, radii, poly)
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        # Unchunked, each (P, E) intermediate is 1000 * 2048 * 8 B = 16 MB and
+        # several are alive at once.
+        assert peak < 40e6, f"peak {peak / 1e6:.0f} MB"
+
+    @pytest.mark.parametrize("budget", [1, 37, 5000])
+    def test_chunked_fractions_identical(self, monkeypatch, budget):
+        from pointpats import distance_statistics as ds
+
+        poly = self._many_sided_window(64)
+        centres, radii = self._boundary_circles(300, np.random.default_rng(1))
+        expected = ds._circle_fraction_inside(centres, radii, poly)
+        monkeypatch.setattr(ds, "_CIRCLE_CHUNK_ELEMENTS", budget)
+        np.testing.assert_array_equal(
+            ds._circle_fraction_inside(centres, radii, poly), expected
+        )
+
+    @pytest.mark.parametrize("metric", ["cityblock", "chebyshev"])
+    def test_isotropic_rejects_non_euclidean_metric(self, metric):
+        coords = np.random.default_rng(2).uniform(0, 10, (40, 2))
+        with pytest.raises(ValueError, match="Euclidean"):
+            k(
+                coords,
+                hull=box(0, 0, 10, 10),
+                metric=metric,
+                edge_correction="isotropic",
+            )
+
+    def test_isotropic_accepts_precomputed_distances(self):
+        coords = np.random.default_rng(3).uniform(0, 10, (40, 2))
+        poly = box(0, 0, 10, 10)
+        support = np.linspace(0, 3, 7)
+        _, direct = k(coords, support=support, hull=poly, edge_correction="isotropic")
+        _, pre = k(
+            coords,
+            support=support,
+            hull=poly,
+            distances=spatial.distance.pdist(coords),
+            metric="precomputed",
+            edge_correction="isotropic",
+        )
+        np.testing.assert_allclose(pre, direct, rtol=1e-12)
+
+
+class TestCircleFractionEdgePruning:
+    """Only edges near a circle are examined, so detailed windows stay fast."""
+
+    @staticmethod
+    def _detailed_holed_window(n_edges):
+        theta = np.linspace(0, 2 * np.pi, n_edges, endpoint=False)
+        # A wobbly outer ring (not convex) with two square holes.
+        rho = 10 + 0.3 * np.sin(7 * theta)
+        outer = np.column_stack([rho * np.cos(theta), rho * np.sin(theta)])
+        holes = [box(-3, -3, -1, -1).exterior.coords, box(2, 1, 4, 3).exterior.coords]
+        return shapely.Polygon(outer, holes)
+
+    def test_matches_dense_polygon_reference(self):
+        from pointpats.distance_statistics import _circle_fraction_inside
+
+        poly = self._detailed_holed_window(512)
+        rng = np.random.default_rng(4)
+        centres = rng.uniform(-10, 10, (200, 2))
+        radii = rng.uniform(0.2, 4.0, 200)
+        frac = _circle_fraction_inside(centres, radii, poly)
+        rings = shapely.buffer(shapely.points(centres), radii, quad_segs=2048)
+        circles = shapely.get_exterior_ring(rings)
+        expected = shapely.length(shapely.intersection(circles, poly)) / shapely.length(
+            circles
+        )
+        np.testing.assert_allclose(frac, expected, atol=1e-5)
+
+    def test_detailed_window_is_fast(self):
+        import time
+
+        from pointpats.distance_statistics import _circle_fraction_inside
+
+        # Examining every edge for every circle took ~10 s here.
+        poly = self._detailed_holed_window(4096)
+        rng = np.random.default_rng(5)
+        ang = rng.uniform(0, 2 * np.pi, 20_000)
+        rad = rng.uniform(8.5, 9.5, 20_000)
+        centres = np.column_stack([rad * np.cos(ang), rad * np.sin(ang)])
+        radii = rng.uniform(1.0, 2.5, 20_000)
+        start = time.perf_counter()
+        _circle_fraction_inside(centres, radii, poly)
+        elapsed = time.perf_counter() - start
+        assert elapsed < 3.0, f"{elapsed:.1f}s"
+
+
+class TestIsotropicEdgeCases:
+    """Circles through window vertices and non-Euclidean metrics."""
+
+    def test_circles_through_window_vertices(self):
+        # With a convex-hull window every hull vertex is a data point, so pair
+        # circles pass exactly through vertices; such crossings must not be lost.
+        from pointpats.distance_statistics import _circle_fraction_inside
+
+        rng = np.random.default_rng(0)
+        for _ in range(8):
+            pts = rng.uniform(0, 1, (30, 2))
+            hull = shapely.MultiPoint(pts).convex_hull
+            verts = np.asarray(hull.exterior.coords)[:-1]
+            for i in range(len(pts)):
+                d = np.linalg.norm(verts - pts[i], axis=1)
+                keep = d > 1e-9
+                centres = np.repeat(pts[i : i + 1], keep.sum(), axis=0)
+                frac = _circle_fraction_inside(centres, d[keep], hull)
+                circles = shapely.get_exterior_ring(
+                    shapely.buffer(shapely.points(centres), d[keep], quad_segs=4096)
+                )
+                expected = shapely.length(
+                    shapely.intersection(circles, hull)
+                ) / shapely.length(circles)
+                # The reference polygonises the circle; this fine one is within
+                # ~5e-6 (before the fix, errors reached 0.5).
+                np.testing.assert_allclose(frac, expected, atol=2e-5)
+
+    @pytest.mark.parametrize("func", [k, l])
+    def test_all_with_non_euclidean_metric_keeps_other_corrections(self, func):
+        coords = np.random.default_rng(6).uniform(0, 10, (50, 2))
+        poly = box(0, 0, 10, 10)
+        support = np.linspace(0, 2, 5)
+        with pytest.warns(UserWarning, match="isotropic"):
+            res = func(
+                coords,
+                support=support,
+                hull=poly,
+                metric="cityblock",
+                edge_correction="all",
+            )
+        assert np.isnan(res.isotropic).all()
+        for name in ("border", "translate"):
+            _, single = func(
+                coords,
+                support=support,
+                hull=poly,
+                metric="cityblock",
+                edge_correction=name,
+            )
+            np.testing.assert_allclose(getattr(res, name)[: len(single)], single)
+
+    @pytest.mark.parametrize("alias", ["l2", "minkowski"])
+    def test_isotropic_accepts_euclidean_aliases(self, alias):
+        coords = np.random.default_rng(7).uniform(0, 10, (50, 2))
+        poly = box(0, 0, 10, 10)
+        support = np.linspace(0, 2, 5)
+        _, expected = k(coords, support=support, hull=poly, edge_correction="isotropic")
+        _, got = k(
+            coords,
+            support=support,
+            hull=poly,
+            metric=alias,
+            edge_correction="isotropic",
+        )
+        np.testing.assert_allclose(got, expected)
