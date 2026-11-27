@@ -179,17 +179,31 @@ def _isotropic_weights(coordinates, poly, support):
     return weights
 
 
-def _translate_pair_weights(coordinates, poly, area):
+def _translate_pair_weights(coordinates, poly, area, pair_mask=None):
     """Per-pair translation weights for the translation edge correction.
 
     For each unordered pair (i, j), the weight is area(W)² / area(W ∩ (W + h_ij))
-    where h_ij = x_j - x_i.
+    where h_ij = x_j - x_i. If the overlap has zero area (only possible in
+    degenerate cases, e.g. points on opposite corners), the pair is left
+    uncorrected: weight = area(W).
+
+    Parameters
+    ----------
+    pair_mask : numpy.ndarray of bool, optional
+        Aligned with scipy pdist output. Weights are computed only for pairs
+        where it is True; other entries are NaN. Use it to skip pairs that are
+        farther apart than any support value.
 
     Returns a 1-D array of shape (n*(n-1)//2,) aligned with scipy pdist output.
     """
     n = len(coordinates)
     rows, cols = numpy.triu_indices(n, k=1)
+    weights = numpy.full(len(rows), numpy.nan)
+    if pair_mask is not None:
+        rows, cols = rows[pair_mask], cols[pair_mask]
     n_pairs = len(rows)
+    if n_pairs == 0:
+        return weights
     translations = coordinates[cols] - coordinates[rows]  # (n_pairs, 2)
 
     exterior_coords = numpy.array(poly.exterior.coords)  # (m, 2) — closed ring
@@ -209,9 +223,13 @@ def _translate_pair_weights(coordinates, poly, area):
             hole_rings = [shapely.linearrings(sh[k_idx]) for sh in all_shifted_holes]
             shifted_polys[k_idx] = shapely.polygons(shell, hole_rings)
 
-    orig_array = numpy.full(n_pairs, poly)
-    overlap_areas = shapely.area(shapely.intersection(orig_array, shifted_polys))
-    return numpy.where(overlap_areas > 0, area * area / overlap_areas, area * area)
+    overlap_areas = shapely.area(shapely.intersection(poly, shifted_polys))
+    with numpy.errstate(divide="ignore"):
+        pair_weights = numpy.where(overlap_areas > 0, area * area / overlap_areas, area)
+    if pair_mask is None:
+        return pair_weights
+    weights[pair_mask] = pair_weights
+    return weights
 
 
 def _kaplan_meier_cdf(obs_times, events):
@@ -889,7 +907,7 @@ def k(
           arc length of the circle of radius r centred at i that lies inside the
           window, computed exactly via shapely. Points fully inside get w_i = 1.
         * ``'translate'``: translation correction (Ohser & Stoyan 1981). For each pair
-          (i, j) with d_ij ≤ r, the weight is area(W)² / area(W ∩ (W + h_ij))
+          (i, j) with d_ij < r, the weight is area(W)² / area(W ∩ (W + h_ij))
           where h_ij = x_j − x_i. Pairs whose translation keeps W fully inside
           get weight area(W) (reducing to the uncorrected estimator).
         * ``'erosion'``: identical to ``'border'``
@@ -1077,7 +1095,9 @@ def k(
                 count_i = numpy.zeros(n, dtype=numpy.int64)
                 numpy.add.at(count_i, rows[within_r], 1)
                 numpy.add.at(count_i, cols[within_r], 1)
-                k_values[j_idx] = (area / (n * n)) * (weights[:, j_idx] * count_i).sum()
+                k_values[j_idx] = (area / (n * (n - 1))) * (
+                    weights[:, j_idx] * count_i
+                ).sum()
         else:
             tree = _build_best_tree(coordinates, metric)
             for j_idx, r in enumerate(support):
@@ -1092,7 +1112,9 @@ def k(
                         )
                         - 1
                     )
-                k_values[j_idx] = (area / (n * n)) * (weights[:, j_idx] * count_i).sum()
+                k_values[j_idx] = (area / (n * (n - 1))) * (
+                    weights[:, j_idx] * count_i
+                ).sum()
 
         return support, k_values
 
@@ -1101,19 +1123,22 @@ def k(
         area = _area(poly)
         if upper_tri_distances is None:
             upper_tri_distances = spatial.distance.pdist(coordinates, metric=metric)
-        w_pairs = _translate_pair_weights(coordinates, poly, area)
+        # Only pairs closer than the largest support value can contribute.
+        w_pairs = _translate_pair_weights(
+            coordinates, poly, area, pair_mask=upper_tri_distances < support.max()
+        )
         k_values = numpy.zeros(len(support))
         for j_idx, r in enumerate(support):
             within_r = upper_tri_distances < r
-            k_values[j_idx] = (2.0 / (n * n)) * w_pairs[within_r].sum()
+            k_values[j_idx] = (2.0 / (n * (n - 1))) * w_pairs[within_r].sum()
         return support, k_values
 
     # Non-erosion path: condensed pairwise distances.
     if upper_tri_distances is None:
         upper_tri_distances = spatial.distance.pdist(coordinates, metric=metric)
     n_pairs_less_than_d = (upper_tri_distances < support.reshape(-1, 1)).sum(axis=1)
-    intensity = n / _area(hull_prepared)
-    k_estimate = ((n_pairs_less_than_d * 2) / n) / intensity
+    # K(r) = |W| / (n (n - 1)) * #{ordered pairs with d_ij < r}, matching spatstat.
+    k_estimate = 2 * n_pairs_less_than_d * _area(hull_prepared) / (n * (n - 1))
     return support, k_estimate
 
 

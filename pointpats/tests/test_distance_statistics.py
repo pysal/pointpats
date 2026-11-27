@@ -1884,3 +1884,97 @@ def test_j_rs_is_nan_where_g_rs_is_undefined():
     assert beyond.any()
     assert np.isnan(jv[beyond]).all()
     assert not (jv == 0).any()
+
+
+# ---------------------------------------------------------------------------
+# _translate_pair_weights: zero-overlap fallback and support-distance filter
+# ---------------------------------------------------------------------------
+
+from pointpats.distance_statistics import _translate_pair_weights  # noqa: E402
+
+
+def _corner_pattern(scale):
+    """Random points plus two opposite corners, whose translated windows meet
+    in a single point (zero-area overlap)."""
+    inner = np.random.default_rng(3).uniform(0.1, 0.9, (25, 2))
+    coords = np.vstack([inner, [[0.0, 0.0], [1.0, 1.0]]]) * scale
+    return coords, box(0, 0, scale, scale)
+
+
+class TestTranslatePairWeights:
+    def test_zero_overlap_fallback_is_window_area(self):
+        scale = 1000.0
+        coords = np.array([[0.0, 0.0], [scale, scale]])
+        poly = box(0, 0, scale, scale)
+        weights = _translate_pair_weights(coords, poly, poly.area)
+        # A zero-area overlap falls back to "no correction" (e_ij = 1), i.e.
+        # weight = area, not area**2 (which depends on the units).
+        np.testing.assert_allclose(weights, [poly.area])
+
+    def test_k_translate_is_scale_equivariant(self):
+        # K has units of area: scaling coordinates by c scales K(c r) by c**2.
+        # The corner pair (zero overlap) lies within the support.
+        c = 1000.0
+        coords1, poly1 = _corner_pattern(1.0)
+        coordsc, polyc = _corner_pattern(c)
+        support = np.linspace(0, 1.5, 7)
+        _, k1 = k(coords1, hull=poly1, support=support, edge_correction="translate")
+        _, kc = k(coordsc, hull=polyc, support=support * c, edge_correction="translate")
+        np.testing.assert_allclose(kc, k1 * c**2, rtol=1e-9)
+
+    def test_pair_mask_matches_full_weights(self, rng):
+        coords = rng.uniform(0, 10, (40, 2))
+        poly = box(0, 0, 10, 10)
+        full = _translate_pair_weights(coords, poly, poly.area)
+        mask = spatial.distance.pdist(coords) < 2.5
+        assert 0 < mask.sum() < len(mask)
+        masked = _translate_pair_weights(coords, poly, poly.area, pair_mask=mask)
+        assert masked.shape == full.shape
+        np.testing.assert_allclose(masked[mask], full[mask])
+        assert np.isnan(masked[~mask]).all()
+
+    def test_k_translate_only_builds_geometry_within_support(self, rng, monkeypatch):
+        coords = rng.uniform(0, 10, (60, 2))
+        poly = box(0, 0, 10, 10)
+        support = np.linspace(0, 2, 5)
+        n_close = int((spatial.distance.pdist(coords) < support.max()).sum())
+
+        calls = []
+        real_intersection = shapely.intersection
+
+        def counting_intersection(a, b, *args, **kwargs):
+            calls.append(np.size(b))
+            return real_intersection(a, b, *args, **kwargs)
+
+        monkeypatch.setattr(shapely, "intersection", counting_intersection)
+        k(coords, hull=poly, support=support, edge_correction="translate")
+        assert calls == [n_close]
+
+    def test_k_translate_unchanged_by_filter(self, rng):
+        coords = rng.uniform(0, 10, (60, 2))
+        poly = box(0, 0, 10, 10)
+        support = np.linspace(0, 3, 7)
+        n = len(coords)
+        d = spatial.distance.pdist(coords)
+        w = _translate_pair_weights(coords, poly, poly.area)
+        scale = 2.0 / (n * (n - 1))
+        expected = np.array([scale * w[d < r].sum() for r in support])
+        _, kvals = k(coords, hull=poly, support=support, edge_correction="translate")
+        np.testing.assert_allclose(kvals, expected, rtol=1e-12)
+
+
+@pytest.mark.parametrize("edge_correction", [None, "isotropic"])
+def test_k_scales_by_n_times_n_minus_one(edge_correction):
+    # K(r) = |W| / (n (n - 1)) * sum over ordered pairs with d_ij < r of the
+    # pair weights, as in spatstat. Far from the boundary every isotropic weight
+    # is 1, so both reduce to the plain pair count. (Translate weights exceed 1
+    # for any shift; see TestTranslatePairWeights.)
+    rng = np.random.default_rng(10)
+    coords = rng.uniform(40, 60, (30, 2))
+    poly = box(0, 0, 100, 100)
+    support = np.linspace(0, 5, 6)
+    _, values = k(coords, support=support, hull=poly, edge_correction=edge_correction)
+    d = spatial.distance.pdist(coords)
+    n = len(coords)
+    expected = [2 * (d < r).sum() * poly.area / (n * (n - 1)) for r in support]
+    np.testing.assert_allclose(values, expected, rtol=1e-6)
