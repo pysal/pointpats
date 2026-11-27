@@ -440,6 +440,7 @@ def f(
     hull=None,
     edge_correction=_NOTSET,
     rng=None,
+    test_points=None,
 ):
     """Ripley's F function
 
@@ -456,9 +457,10 @@ def f(
         numpy.ndarray, used directly within numpy.histogram
     distances : numpy.ndarray
         distances from p random test points to their nearest event in
-        ``coordinates``, shaped (n, p) or (p,). Honoured only when ``edge_correction``
-        is ``None`` (uncorrected); spatial corrections always generate test points
-        internally.
+        ``coordinates``, shaped (n, p) or (p,). Without ``test_points`` they are
+        honoured only when ``edge_correction`` is ``None`` (uncorrected), since the
+        spatial corrections need the test points' locations; with ``test_points``
+        they must be those points' distances and are used by every correction.
     metric : str or callable
         distance metric to use when building search tree
     hull : bounding box, scipy.spatial.ConvexHull, shapely.geometry.Polygon, or None
@@ -486,8 +488,13 @@ def f(
             Pass ``edge_correction=None`` to retain the current uncorrected
             estimator, or ``edge_correction='all'`` to opt in now.
     rng : int, numpy.random.Generator, or None
-        Seed or generator for the internal random test points. Ignored when
-        ``distances`` is supplied. Useful for reproducible tests.
+        Seed or generator for the internal random test points (1000 points drawn
+        uniformly in the window). Ignored when ``test_points`` is given.
+    test_points : numpy.ndarray of shape (p, 2), optional
+        Locations of the empty-space test points. When given they are used by
+        every correction instead of drawing random points, so repeated calls
+        (e.g. the observed pattern and the simulations in ``f_test``) are
+        evaluated at the same locations.
 
     Returns
     -------
@@ -517,15 +524,64 @@ def f(
     )
     n = coordinates.shape[0]
 
+    if distances is not None:
+        if distances.ndim == 2:
+            k_, p_ = distances.shape
+            if k_ == p_ == n:
+                warnings.warn(
+                    f"A full distance matrix is not required for this function, and"
+                    f" the input matrix is a square {n},{n} matrix. Only the"
+                    f" distances from p random points to their nearest neighbor within"
+                    f" the pattern is required, as an {n},p matrix. Assuming the"
+                    f" provided distance matrix has rows pertaining to input"
+                    f" pattern and columns pertaining to the output points.",
+                    stacklevel=2,
+                )
+                distances = distances.min(axis=0)
+            elif k_ == n:
+                distances = distances.min(axis=0)
+            else:
+                raise ValueError(
+                    f"Distance matrix should have the same rows as the input"
+                    f" coordinates with p columns, where n may be equal to p."
+                    f" Received an {k_},{p_} distance matrix for {n} coordinates"
+                )
+        distances = distances.squeeze()
+    if test_points is not None:
+        test_points = numpy.asarray(test_points, dtype=float).reshape(-1, 2)
+        if distances is not None and len(distances) != len(test_points):
+            raise ValueError(
+                f"distances has {len(distances)} values but test_points has "
+                f"{len(test_points)} points; they must correspond."
+            )
+
+    def _test_points_and_distances(known_distances):
+        """Test-point locations and their nearest-event distances.
+
+        Uses ``test_points`` (and ``known_distances`` for them, if given), or
+        else draws random test points in the window.
+        """
+        if test_points is not None:
+            pts = test_points
+            if known_distances is not None:
+                return pts, known_distances
+        else:
+            poly_ = _hull_to_poly(hull_prepared)
+            pts = poisson(hull=poly_, size=(1000, 1), rng=rng).squeeze()
+        tree = _build_best_tree(coordinates, metric)
+        d, _ = tree.query(pts, k=1)
+        return pts, numpy.asarray(d).squeeze()
+
     if edge_correction == "all":
         # ------------------------------------------------------------------ #
         # All corrections: return FEstResult named tuple                      #
         # ------------------------------------------------------------------ #
         poly = _hull_to_poly(hull_prepared)
-        test_pts = poisson(hull=poly, size=(1000, 1), rng=rng).squeeze()
-        tree = _build_best_tree(coordinates, metric)
-        _d, _ = tree.query(test_pts, k=1)
-        test_dists = _d.squeeze()
+        # Precomputed distances without locations cannot serve every estimator
+        # consistently, so they are used only alongside test_points.
+        test_pts, test_dists = _test_points_and_distances(
+            distances if test_points is not None else None
+        )
 
         area_w = poly.area
         intensity = n / area_w
@@ -553,58 +609,22 @@ def f(
         return FEstResult(support, theo, raw, f_rs, f_km, f_cs)
 
     # ------------------------------------------------------------------ #
-    # Compute test-point distances (precomputed or fresh)                 #
-    # ------------------------------------------------------------------ #
-    if distances is not None:
-        if distances.ndim == 2:
-            k_, p_ = distances.shape
-            if k_ == p_ == n:
-                warnings.warn(
-                    f"A full distance matrix is not required for this function, and"
-                    f" the input matrix is a square {n},{n} matrix. Only the"
-                    f" distances from p random points to their nearest neighbor within"
-                    f" the pattern is required, as an {n},p matrix. Assuming the"
-                    f" provided distance matrix has rows pertaining to input"
-                    f" pattern and columns pertaining to the output points.",
-                    stacklevel=2,
-                )
-                distances = distances.min(axis=0)
-            elif k_ == n:
-                distances = distances.min(axis=0)
-            else:
-                raise ValueError(
-                    f"Distance matrix should have the same rows as the input"
-                    f" coordinates with p columns, where n may be equal to p."
-                    f" Received an {k_},{p_} distance matrix for {n} coordinates"
-                )
-        test_dists = distances.squeeze()
-        test_pts = None
-    else:
-        poly = _hull_to_poly(hull_prepared)
-        test_pts = poisson(hull=poly, size=(1000, 1), rng=rng).squeeze()
-        tree = _build_best_tree(coordinates, metric)
-        _d, _ = tree.query(test_pts, k=1)
-        test_dists = _d.squeeze()
-
-    # ------------------------------------------------------------------ #
     # Uncorrected                                                         #
     # ------------------------------------------------------------------ #
     if edge_correction in (None, "raw"):
-        return support, _ecdf(test_dists, support)
+        if distances is not None:
+            return support, _ecdf(distances, support)
+        return support, _ecdf(_test_points_and_distances(None)[1], support)
 
     # ------------------------------------------------------------------ #
     # Spatial corrections — need test point locations                     #
     # ------------------------------------------------------------------ #
-    if test_pts is None:
-        # User supplied precomputed distances but requested a spatial
-        # correction: generate fresh test points for the correction.
-        poly = _hull_to_poly(hull_prepared)
-        test_pts = poisson(hull=poly, size=(1000, 1), rng=rng).squeeze()
-        tree = _build_best_tree(coordinates, metric)
-        _d, _ = tree.query(test_pts, k=1)
-        test_dists = _d.squeeze()
-    else:
-        poly = _hull_to_poly(hull_prepared)
+    # Precomputed distances alone carry no locations, so without test_points
+    # the corrections draw their own test points.
+    test_pts, test_dists = _test_points_and_distances(
+        distances if test_points is not None else None
+    )
+    poly = _hull_to_poly(hull_prepared)
 
     shapely_test_pts = shapely.points(test_pts[:, 0], test_pts[:, 1])
     dtb_test = shapely.distance(shapely_test_pts, poly.boundary)
@@ -819,6 +839,7 @@ def j(
     edge_correction=_NOTSET,
     truncate=True,
     rng=None,
+    test_points=None,
 ):
     """Ripley's J function
 
@@ -860,6 +881,11 @@ def j(
     truncate: bool (default: True)
         when True, truncate the result at the first non-finite value (e.g. where
         F reaches 1).
+    rng : int, numpy.random.Generator, or None
+        Seed or generator for the random empty-space test points used by F.
+        Ignored when ``test_points`` is given.
+    test_points : numpy.ndarray of shape (p, 2), optional
+        Locations of the empty-space test points for F; see :func:`f`.
 
     Returns
     -------
@@ -897,7 +923,12 @@ def j(
 
         g_result = g(coords_arr, support=supp, hull=poly, edge_correction="all")
         f_result = f(
-            coords_arr, support=supp, hull=poly, edge_correction="all", rng=rng
+            coords_arr,
+            support=supp,
+            hull=poly,
+            edge_correction="all",
+            rng=rng,
+            test_points=test_points,
         )
 
         def _ratio(gv, fv):
@@ -940,6 +971,7 @@ def j(
         hull=hull,
         edge_correction=f_ec,
         rng=rng,
+        test_points=test_points,
     )
     gsupport, gstats = g(
         coordinates,
@@ -1438,9 +1470,11 @@ def _ripley_test(
     core_kwargs["hull"] = hull
 
     if calltype in ("F", "J"):
-        # Empty-space points are drawn once from the window and their
-        # distances reused across the observed pattern and all simulations.
+        # Empty-space points are drawn once from the window and reused across
+        # the observed pattern and all simulations, both for their distances
+        # and (for the corrections) their locations.
         empty_space_points = poisson(hull, size=(1000, 1))
+        core_kwargs["test_points"] = empty_space_points.reshape(-1, 2)
 
         if distances is None:
             empty_space_distances, _ = _k_neighbors(tree, empty_space_points, k=1)

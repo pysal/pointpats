@@ -2226,3 +2226,110 @@ class TestIsotropicEdgeCases:
             edge_correction="isotropic",
         )
         np.testing.assert_allclose(got, expected)
+
+
+class TestSharedTestPoints:
+    """Corrected F/J reuse one set of empty-space test points (finding 6)."""
+
+    @staticmethod
+    def _data():
+        coords = np.random.default_rng(9).uniform(0, 10, (60, 2))
+        return coords, box(0, 0, 10, 10), np.linspace(0, 2, 9)
+
+    @pytest.mark.parametrize("ec", [None, "rs", "km", "cs"])
+    def test_f_test_points_match_seeded_draw(self, ec):
+        from pointpats.random import poisson
+
+        coords, poly, support = self._data()
+        pts = poisson(poly, size=(1000, 1), rng=3).squeeze()
+        _, seeded = f(coords, support=support, hull=poly, edge_correction=ec, rng=3)
+        _, given = f(
+            coords, support=support, hull=poly, edge_correction=ec, test_points=pts
+        )
+        np.testing.assert_allclose(given, seeded)
+
+    def test_f_all_uses_test_points(self):
+        from pointpats.random import poisson
+
+        coords, poly, support = self._data()
+        pts = poisson(poly, size=(1000, 1), rng=3).squeeze()
+        seeded = f(coords, support=support, hull=poly, edge_correction="all", rng=3)
+        given = f(
+            coords, support=support, hull=poly, edge_correction="all", test_points=pts
+        )
+        for name in ("raw", "rs", "km", "cs"):
+            np.testing.assert_allclose(getattr(given, name), getattr(seeded, name))
+
+    @pytest.mark.parametrize("ec", ["rs", "km", "han", "all"])
+    def test_j_test_points_match_seeded_draw(self, ec):
+        from pointpats.random import poisson
+
+        coords, poly, support = self._data()
+        pts = poisson(poly, size=(1000, 1), rng=4).squeeze()
+        kw = {
+            "support": support,
+            "hull": poly,
+            "edge_correction": ec,
+            "truncate": False,
+        }
+        seeded = j(coords, rng=4, **kw)
+        given = j(coords, test_points=pts, **kw)
+        np.testing.assert_allclose(np.asarray(given[1]), np.asarray(seeded[1]))
+        if ec == "all":
+            for name in ("rs", "km", "han", "un"):
+                np.testing.assert_allclose(getattr(given, name), getattr(seeded, name))
+
+    def test_supplied_distances_with_test_points(self):
+        coords, poly, support = self._data()
+        pts = np.random.default_rng(5).uniform(0, 10, (500, 2))
+        d = spatial.cKDTree(coords).query(pts, k=1)[0]
+        _, a = f(
+            coords, support=support, hull=poly, edge_correction="km", test_points=pts
+        )
+        _, b = f(
+            coords,
+            support=support,
+            hull=poly,
+            edge_correction="km",
+            test_points=pts,
+            distances=d,
+        )
+        np.testing.assert_allclose(a, b)
+        with pytest.raises(ValueError, match="test_points"):
+            f(
+                coords,
+                support=support,
+                hull=poly,
+                edge_correction="km",
+                test_points=pts,
+                distances=d[:-1],
+            )
+
+    @pytest.mark.parametrize("calltype,ec", [("F", "km"), ("F", "cs"), ("J", "km")])
+    def test_ripley_test_shares_points(self, monkeypatch, calltype, ec):
+        from pointpats import distance_statistics as ds
+
+        stat, container = ds._ripley_dispatch[calltype]
+        seen = []
+
+        def spy(*args, **kwargs):
+            seen.append(kwargs.get("test_points"))
+            return stat(*args, **kwargs)
+
+        monkeypatch.setitem(ds._ripley_dispatch, calltype, (spy, container))
+        coords, poly, support = self._data()
+        test = ds.f_test if calltype == "F" else ds.j_test
+        kw = {"truncate": False} if calltype == "J" else {}
+        test(
+            coords,
+            support=support,
+            hull=poly,
+            edge_correction=ec,
+            n_simulations=4,
+            n_jobs=1,
+            **kw,
+        )
+        assert len(seen) == 5
+        assert seen[0] is not None
+        for pts in seen[1:]:
+            np.testing.assert_array_equal(pts, seen[0])
