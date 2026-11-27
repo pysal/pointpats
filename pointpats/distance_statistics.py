@@ -721,7 +721,8 @@ def j(
             Pass ``edge_correction=None`` to retain the current uncorrected
             estimator, or ``edge_correction='all'`` to opt in now.
     truncate: bool (default: True)
-        when True, truncate the result at the first infinity (where F reaches 1).
+        when True, truncate the result at the first non-finite value (e.g. where
+        F reaches 1).
 
     Returns
     -------
@@ -816,14 +817,15 @@ def j(
         return len(a) != len(b) or not numpy.allclose(a, b)
 
     if isinstance(support, numpy.ndarray) and _supports_differ(gsupport, support):
+        # A corrected G may be undefined past its (clipped) support: NaN, not 1.
         gfunction = interpolate.interp1d(
-            gsupport, gstats, fill_value=1, bounds_error=False
+            gsupport, gstats, fill_value=numpy.nan, bounds_error=False
         )
         gstats = gfunction(support)
         gsupport = support
     if _supports_differ(gsupport, fsupport):
         ffunction = interpolate.interp1d(
-            fsupport, fstats, fill_value=1, bounds_error=False
+            fsupport, fstats, fill_value=numpy.nan, bounds_error=False
         )
         fstats = ffunction(gsupport)
         fsupport = gsupport
@@ -837,7 +839,7 @@ def j(
         if len(result[1]) != len(hazard_ratio):
             warnings.warn(
                 f"requested {support} bins to evaluate the J function, but"
-                f" it reaches infinity at d={result[0][-1]:.4f}, meaning only"
+                f" it is not finite from d={gsupport[len(result[0])]:.4f}, meaning only"
                 f" {len(result[0])} bins will be used to characterize the J function.",
                 stacklevel=2,
             )

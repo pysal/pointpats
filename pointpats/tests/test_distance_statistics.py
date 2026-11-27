@@ -1864,3 +1864,23 @@ def test_uncorrected_f_normalises_by_all_test_points():
     _, fvals = f(coords, support=short, hull=poly, edge_correction=None)
     assert ref["F_raw"][5] < 0.9
     np.testing.assert_allclose(fvals, ref["F_raw"][:6], atol=1e-10)
+
+
+def test_j_rs_is_nan_where_g_rs_is_undefined():
+    rng = np.random.default_rng(1)
+    coords = rng.uniform(0, 10, (15, 2))
+    poly = box(0, 0, 10, 10)
+    support = np.linspace(0, 6, 13)
+    g_support, _ = g(coords, hull=poly, support=support, edge_correction="rs")
+    s, jv = j(
+        coords,
+        hull=poly,
+        support=support,
+        edge_correction="rs",
+        truncate=False,
+        rng=0,
+    )
+    beyond = s > g_support.max()
+    assert beyond.any()
+    assert np.isnan(jv[beyond]).all()
+    assert not (jv == 0).any()
