@@ -49,7 +49,7 @@ LEstResult = namedtuple(
 )
 
 
-def _prepare(coordinates, support, distances, metric, hull, edge_correction):
+def _prepare(coordinates, support, distances, metric, hull):
     """
     prepare the arguments to convert into a standard format
     1. cast the coordinates to a numpy array
@@ -68,10 +68,6 @@ def _prepare(coordinates, support, distances, metric, hull, edge_correction):
                                       from start to stop
         - numpy.ndarray -> passed through
     """
-    # Throw early if edge correction is requested
-    if edge_correction is not None:
-        raise NotImplementedError("Edge correction is not currently implemented.")
-
     if isinstance(coordinates, geopandas.GeoDataFrame | geopandas.GeoSeries):
         coordinates = shapely.get_coordinates(coordinates.geometry)
 
@@ -129,7 +125,7 @@ def _prepare(coordinates, support, distances, metric, hull, edge_correction):
                 f"the function. Received object of type {type(support)}: {support}"
             ) from None
 
-    return coordinates, support, distances, metric, hull, edge_correction
+    return coordinates, support, distances, metric, hull
 
 
 def _hull_to_poly(hull_prepared):
@@ -332,9 +328,8 @@ def f(
             f"edge_correction must be one of {_valid_f[:-1]}. Got {edge_correction!r}"
         )
 
-    # _prepare raises NotImplementedError for non-None edge_correction; bypass.
-    coordinates, support, distances, metric, hull_prepared, _ = _prepare(
-        coordinates, support, distances, metric, hull, None
+    coordinates, support, distances, metric, hull_prepared = _prepare(
+        coordinates, support, distances, metric, hull
     )
     n = coordinates.shape[0]
 
@@ -545,9 +540,8 @@ def g(
             f"edge_correction must be one of {_valid_g[:-2]}. Got {edge_correction!r}"
         )
 
-    # _prepare raises NotImplementedError for non-None edge_correction; bypass.
-    coordinates, support, distances, metric, hull_prepared, _ = _prepare(
-        coordinates, support, distances, metric, hull, None
+    coordinates, support, distances, metric, hull_prepared = _prepare(
+        coordinates, support, distances, metric, hull
     )
 
     # ------------------------------------------------------------------ #
@@ -767,8 +761,8 @@ def j(
         # ------------------------------------------------------------------ #
         # All corrections: return JEstResult named tuple                      #
         # ------------------------------------------------------------------ #
-        coords_arr, supp, _, metric_out, hull_prep, _ = _prepare(
-            coordinates, support, None, metric, hull, None
+        coords_arr, supp, _, metric_out, hull_prep = _prepare(
+            coordinates, support, None, metric, hull
         )
         poly = _hull_to_poly(hull_prep)
 
@@ -939,8 +933,8 @@ def k(
         edge_correction = None
 
     if edge_correction == "all":
-        coordinates_arr, support_arr, distances_out, metric, hull_prepared, _ = (
-            _prepare(coordinates, support, distances, metric, hull, None)
+        coordinates_arr, support_arr, distances_out, metric, hull_prepared = _prepare(
+            coordinates, support, distances, metric, hull
         )
         poly = _hull_to_poly(hull_prepared)
         theo = numpy.pi * support_arr**2
@@ -990,8 +984,8 @@ def k(
     use_isotropic = edge_correction == "isotropic"
     use_translate = edge_correction == "translate"
 
-    coordinates, support, distances, metric, hull_prepared, _ = _prepare(
-        coordinates, support, distances, metric, hull, None
+    coordinates, support, distances, metric, hull_prepared = _prepare(
+        coordinates, support, distances, metric, hull
     )
     n = coordinates.shape[0]
     upper_tri_n = n * (n - 1) * 0.5
