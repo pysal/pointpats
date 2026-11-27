@@ -224,17 +224,35 @@ def _kaplan_meier_cdf(obs_times, events):
     """
     obs_times = numpy.asarray(obs_times, dtype=float)
     events = numpy.asarray(events, dtype=int)
-    unique_t = numpy.sort(numpy.unique(obs_times[events == 1]))
+    unique_t, n_events = numpy.unique(obs_times[events == 1], return_counts=True)
     if len(unique_t) == 0:
         return numpy.array([], dtype=float), numpy.array([], dtype=float)
-    survival = 1.0
-    cdf = numpy.zeros(len(unique_t))
-    for i, t in enumerate(unique_t):
-        n_at_risk = int((obs_times >= t).sum())
-        n_events = int(((obs_times == t) & (events == 1)).sum())
-        survival *= 1.0 - n_events / n_at_risk
-        cdf[i] = 1.0 - survival
-    return unique_t, cdf
+    # At risk at t: observations with time >= t (censored at t still at risk).
+    sorted_obs = numpy.sort(obs_times)
+    n_at_risk = len(sorted_obs) - numpy.searchsorted(sorted_obs, unique_t, side="left")
+    survival = numpy.cumprod(1.0 - n_events / n_at_risk)
+    return unique_t, 1.0 - survival
+
+
+def _ecdf(distances, support):
+    """Uncorrected estimate of a distance CDF: the fraction of all distances that
+    are <= each support value (normalised by every observation, not only those
+    within the support range)."""
+    sorted_d = numpy.sort(numpy.asarray(distances, dtype=float))
+    return numpy.searchsorted(sorted_d, support, side="right") / len(sorted_d)
+
+
+def _km_estimate(distances, dist_to_boundary, support):
+    """Kaplan-Meier (Baddeley & Gill) estimate of a distance CDF at `support`.
+
+    Each distance is censored by its distance to the window boundary. A
+    distance no greater than the boundary distance is observed (d <= b),
+    otherwise it is right-censored at the boundary distance.
+    """
+    obs_times = numpy.minimum(distances, dist_to_boundary)
+    events = (distances <= dist_to_boundary).astype(int)
+    km_times, km_cdf = _kaplan_meier_cdf(obs_times, events)
+    return _km_at_support(km_times, km_cdf, support)
 
 
 def _km_at_support(km_times, km_cdf, support):
@@ -243,6 +261,33 @@ def _km_at_support(km_times, km_cdf, support):
         return numpy.zeros(len(support))
     idx = numpy.searchsorted(km_times, support, side="right") - 1
     return numpy.where(idx >= 0, km_cdf[numpy.clip(idx, 0, len(km_cdf) - 1)], 0.0)
+
+
+def _hanisch_estimate(distances, dist_to_boundary, poly, support):
+    """Hanisch-type estimate of a distance CDF at `support` (spatstat ``cs``/``han``).
+
+    Only distances that are fully observed (``d <= b``, i.e. the observation
+    lies in the eroded window ``W ⊖ d``) contribute, each weighted by
+    ``1 / area(W ⊖ d)``. The estimate is normalised by the total weight of all
+    contributing observations, so it reaches 1 at the largest observed distance
+    regardless of how far `support` extends. This is the continuous form of
+    spatstat's estimator, which bins the distances on its r grid.
+    """
+    distances = numpy.asarray(distances, dtype=float)
+    keep = distances <= dist_to_boundary
+    d = distances[keep]
+    if d.size == 0:
+        return numpy.zeros(len(support))
+    unique_d, inverse = numpy.unique(d, return_inverse=True)
+    eroded_areas = shapely.area(shapely.buffer(poly, -unique_d))[inverse]
+    valid = eroded_areas > 0
+    if not valid.any():
+        return numpy.zeros(len(support))
+    d, w = d[valid], 1.0 / eroded_areas[valid]
+    order = numpy.argsort(d)
+    d, cum_w = d[order], numpy.cumsum(w[order])
+    idx = numpy.searchsorted(d, support, side="right")
+    return numpy.where(idx > 0, cum_w[numpy.maximum(idx - 1, 0)], 0.0) / cum_w[-1]
 
 
 # ------------------------------------------------------------#
@@ -289,8 +334,10 @@ def f(
           further from the boundary than ``r`` contribute at radius ``r``.
         * ``'km'``: spatial Kaplan-Meier — distance to boundary acts as
           a censoring time in a survival-analysis framework.
-        * ``'cs'``: Chiu-Stoyan correction — observations are weighted by
-          ``area(W) / area(disk(u, d(u)) ∩ W)``.
+        * ``'cs'``: Chiu-Stoyan (Hanisch-type) correction, as in spatstat —
+          only test points whose empty-space distance is no greater than their
+          distance to the boundary (``d(u) <= b(u)``) contribute, each weighted
+          by ``1 / area(W ⊖ d(u))``, the area of the window eroded by ``d(u)``.
         * ``'all'``: compute all four corrections and return an ``FEstResult``
           named tuple with fields ``support``, ``theo``, ``raw``, ``rs``, ``km``,
           ``cs``.
@@ -347,8 +394,7 @@ def f(
         intensity = n / area_w
         theo = 1.0 - numpy.exp(-intensity * numpy.pi * support**2)
 
-        m = len(test_dists)
-        raw = numpy.array([(test_dists <= r).sum() / m for r in support])
+        raw = _ecdf(test_dists, support)
 
         shapely_test_pts = shapely.points(test_pts[:, 0], test_pts[:, 1])
         dtb_test = shapely.distance(shapely_test_pts, poly.boundary)
@@ -362,21 +408,10 @@ def f(
                 f_rs[i] = int((guard & (test_dists <= r)).sum()) / n_guard
 
         # KM
-        obs_t = numpy.minimum(test_dists, dtb_test)
-        ev = (test_dists < dtb_test).astype(int)
-        kmt, kmcdf = _kaplan_meier_cdf(obs_t, ev)
-        f_km = _km_at_support(kmt, kmcdf, support)
+        f_km = _km_estimate(test_dists, dtb_test, support)
 
         # CS (Chiu-Stoyan)
-        disks = shapely.buffer(shapely_test_pts, test_dists)
-        inters = shapely.intersection(disks, poly)
-        inter_areas = shapely.area(inters)
-        disk_areas = numpy.pi * test_dists**2
-        cs_w = numpy.where(
-            (inter_areas > 0) & (test_dists > 0), disk_areas / inter_areas, 1.0
-        )
-        total_cs = cs_w.sum()
-        f_cs = numpy.array([(cs_w[test_dists <= r]).sum() / total_cs for r in support])
+        f_cs = _hanisch_estimate(test_dists, dtb_test, poly, support)
 
         return FEstResult(support, theo, raw, f_rs, f_km, f_cs)
 
@@ -418,9 +453,7 @@ def f(
     # Uncorrected                                                         #
     # ------------------------------------------------------------------ #
     if edge_correction in (None, "raw"):
-        counts, bins = numpy.histogram(test_dists, bins=support)
-        fracs = numpy.cumsum(counts) / counts.sum()
-        return bins, numpy.asarray([0, *fracs])
+        return support, _ecdf(test_dists, support)
 
     # ------------------------------------------------------------------ #
     # Spatial corrections — need test point locations                     #
@@ -449,22 +482,10 @@ def f(
         return support, f_values
 
     if edge_correction == "km":
-        obs_t = numpy.minimum(test_dists, dtb_test)
-        ev = (test_dists < dtb_test).astype(int)
-        kmt, kmcdf = _kaplan_meier_cdf(obs_t, ev)
-        return support, _km_at_support(kmt, kmcdf, support)
+        return support, _km_estimate(test_dists, dtb_test, support)
 
     # edge_correction == "cs"
-    disks = shapely.buffer(shapely_test_pts, test_dists)
-    inters = shapely.intersection(disks, poly)
-    inter_areas = shapely.area(inters)
-    disk_areas = numpy.pi * test_dists**2
-    cs_w = numpy.where(
-        (inter_areas > 0) & (test_dists > 0), disk_areas / inter_areas, 1.0
-    )
-    total_cs = cs_w.sum()
-    f_values = numpy.array([(cs_w[test_dists <= r]).sum() / total_cs for r in support])
-    return support, f_values
+    return support, _hanisch_estimate(test_dists, dtb_test, poly, support)
 
 
 def g(
@@ -504,8 +525,10 @@ def g(
           The support is automatically clipped to the erosion threshold.
         * ``'km'``: spatial Kaplan-Meier — the distance to the boundary acts
           as a censoring time in a survival-analysis framework.
-        * ``'hanisch'``: Hanisch (1984) correction — observations weighted by
-          the inverse area of the window eroded to the observed NND.
+        * ``'hanisch'``: Hanisch (1984) correction — only fully observed
+          nearest-neighbour distances (``d <= b``, distance to the boundary)
+          contribute, each weighted by ``1 / area(W ⊖ d)``, the area of the
+          window eroded by ``d``.
         * ``'all'``: compute all corrections and return a ``GEstResult`` named
           tuple with fields ``support``, ``theo``, ``raw``, ``rs``, ``km``,
           ``hanisch``.
@@ -588,7 +611,7 @@ def g(
         theo = 1.0 - numpy.exp(-intensity * numpy.pi * support**2)
 
         # Raw
-        raw = numpy.array([(nnd <= r).sum() / n for r in support])
+        raw = _ecdf(nnd, support)
 
         shapely_pts = shapely.points(coordinates[:, 0], coordinates[:, 1])
         dtb = shapely.distance(shapely_pts, poly.boundary)
@@ -606,26 +629,10 @@ def g(
         rs_full[rs_mask] = rs_vals
 
         # KM
-        obs_times = numpy.minimum(nnd, dtb)
-        events_arr = (nnd < dtb).astype(int)
-        km_t, km_c = _kaplan_meier_cdf(obs_times, events_arr)
-        km_vals = _km_at_support(km_t, km_c, support)
+        km_vals = _km_estimate(nnd, dtb, support)
 
         # Hanisch
-        unique_nnds = numpy.unique(nnd)
-        nnd_to_ea = {}
-        for d in unique_nnds:
-            eroded = poly.buffer(-d)
-            nnd_to_ea[d] = eroded.area if not eroded.is_empty else 0.0
-        ea = numpy.array([nnd_to_ea[d] for d in nnd])
-        valid_h = ea > 0
-        if valid_h.any():
-            w_h = 1.0 / ea[valid_h]
-            vn = nnd[valid_h]
-            tw = w_h.sum()
-            hanisch_vals = numpy.array([(w_h[vn <= r]).sum() / tw for r in support])
-        else:
-            hanisch_vals = numpy.zeros(len(support))
+        hanisch_vals = _hanisch_estimate(nnd, dtb, poly, support)
 
         return GEstResult(support, theo, raw, rs_full, km_vals, hanisch_vals)
 
@@ -633,9 +640,7 @@ def g(
     # Uncorrected                                                         #
     # ------------------------------------------------------------------ #
     if edge_correction in (None, "raw"):
-        counts, bins = numpy.histogram(nnd, bins=support)
-        fracs = numpy.cumsum(counts) / counts.sum()
-        return bins, numpy.asarray([0, *fracs])
+        return support, _ecdf(nnd, support)
 
     # ------------------------------------------------------------------ #
     # Spatial corrections — need the polygon                              #
@@ -662,26 +667,10 @@ def g(
         return support, g_values
 
     if edge_correction == "km":
-        obs_times = numpy.minimum(nnd, dtb)
-        events_arr = (nnd < dtb).astype(int)
-        km_t, km_c = _kaplan_meier_cdf(obs_times, events_arr)
-        return support, _km_at_support(km_t, km_c, support)
+        return support, _km_estimate(nnd, dtb, support)
 
     # edge_correction == "hanisch"
-    unique_nnds = numpy.unique(nnd)
-    nnd_to_ea = {}
-    for d in unique_nnds:
-        eroded = poly.buffer(-d)
-        nnd_to_ea[d] = eroded.area if not eroded.is_empty else 0.0
-    ea = numpy.array([nnd_to_ea[d] for d in nnd])
-    valid_h = ea > 0
-    if not valid_h.any():
-        return support, numpy.zeros(len(support))
-    w_h = 1.0 / ea[valid_h]
-    vn = nnd[valid_h]
-    tw = w_h.sum()
-    g_values = numpy.array([(w_h[vn <= r]).sum() / tw for r in support])
-    return support, g_values
+    return support, _hanisch_estimate(nnd, dtb, poly, support)
 
 
 def j(

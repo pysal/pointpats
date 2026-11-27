@@ -500,8 +500,10 @@ class TestFRaw:
         assert fracs[0] == 0.0
 
     def test_fracs_ends_at_one(self, coords_and_poly):
+        # F reaches 1 once the support extends past every test-point distance
+        # (the default support, up to the largest NND, may stop short of it).
         coords, _ = coords_and_poly
-        _, fracs = f(coords, edge_correction=None)
+        _, fracs = f(coords, support=(0.0, 20.0, 30), edge_correction=None, rng=7)
         assert fracs[-1] == pytest.approx(1.0)
 
     def test_monotone_non_decreasing(self, coords_and_poly):
@@ -522,7 +524,8 @@ class TestFRaw:
         tree = spatial.KDTree(coords)
         dists, _ = tree.query(test_pts, k=1)
         bins, fracs = f(coords, distances=dists.squeeze(), edge_correction=None)
-        assert fracs[-1] == pytest.approx(1.0)
+        expected = [(dists <= r).mean() for r in bins]
+        np.testing.assert_allclose(fracs, expected)
 
     def test_invalid_edge_correction_raises(self, coords_and_poly):
         coords, _ = coords_and_poly
@@ -651,6 +654,26 @@ class TestFCS:
         s1, v1 = f(coords, hull=poly, edge_correction="cs", rng=7)
         s2, v2 = f(coords, hull=poly, edge_correction="cs", rng=7)
         np.testing.assert_array_equal(v1, v2)
+
+    def test_hanisch_weights_and_censoring(self):
+        # Square 10x10: d=1 -> |W⊖1| = 64, d=2 -> |W⊖2| = 36. The third test
+        # point (d=3 > b=1) is censored and must not contribute.
+        square = box(0, 0, 10, 10)
+        d = np.array([1.0, 2.0, 3.0])
+        b = np.array([5.0, 5.0, 1.0])
+        values = _ds._hanisch_estimate(d, b, square, np.array([0.5, 1.0, 2.0, 3.0]))
+        w1, w2 = 1 / 64, 1 / 36
+        np.testing.assert_allclose(values, [0.0, w1 / (w1 + w2), 1.0, 1.0])
+
+    def test_normalisation_independent_of_support(self, coords_and_poly):
+        # A support that stops short of the largest distance must not force
+        # F_cs to 1 at its last value.
+        coords, poly = coords_and_poly
+        long = np.linspace(0, 3, 31)
+        _, v_long = f(coords, hull=poly, support=long, edge_correction="cs", rng=7)
+        _, v_short = f(coords, hull=poly, support=long[:4], edge_correction="cs", rng=7)
+        assert v_short[-1] < 1.0
+        np.testing.assert_allclose(v_short, v_long[:4])
 
 
 class TestFDefault:
@@ -1494,10 +1517,12 @@ def test_ripley_test_observed_uses_hull(test_func, stat_func, edge_correction):
 def test_j_test_truncation_shapes(csr_unit_square):
     coords, bbox = csr_unit_square
     n_bins = 40
+    # The support reaches well past the largest empty-space distance, so F hits
+    # 1 and J becomes infinite, forcing truncation.
     with pytest.warns(UserWarning, match="bins to evaluate the J function"):
         result = j_test(
             coords,
-            support=n_bins,
+            support=(0.0, 0.5, n_bins),
             hull=bbox,
             edge_correction=None,
             keep_simulations=True,
@@ -1505,7 +1530,7 @@ def test_j_test_truncation_shapes(csr_unit_square):
             n_jobs=1,
         )
     n_support = len(result.support)
-    assert n_support < n_bins + 1
+    assert n_support < n_bins
     assert result.statistic.shape == (n_support,)
     assert result.pvalue.shape == (n_support,)
     assert result.simulations.shape == (_N_SIMS, n_support)
@@ -1646,3 +1671,196 @@ def test_ripley_test_zero_simulations_warns_and_returns_nan():
     with pytest.warns(UserWarning, match="n_simulations must be positive"):
         res = g_test(coords, hull=box(0, 0, 10, 10), n_simulations=0, n_jobs=1)
     assert np.isnan(res.pvalue).all()
+
+
+# ---------------------------------------------------------------------------
+# Kaplan-Meier: tie convention (d == b is observed) and vectorized estimator
+# ---------------------------------------------------------------------------
+
+from pointpats.distance_statistics import _kaplan_meier_cdf  # noqa: E402
+
+
+def _km_cdf_reference(obs_times, events):
+    """Straightforward product-limit loop, kept as an oracle."""
+    obs_times = np.asarray(obs_times, dtype=float)
+    events = np.asarray(events, dtype=int)
+    unique_t = np.unique(obs_times[events == 1])
+    survival, cdf = 1.0, []
+    for t in unique_t:
+        n_at_risk = (obs_times >= t).sum()
+        n_events = ((obs_times == t) & (events == 1)).sum()
+        survival *= 1.0 - n_events / n_at_risk
+        cdf.append(1.0 - survival)
+    return unique_t, np.array(cdf)
+
+
+class TestKaplanMeier:
+    def test_textbook_example(self):
+        # t=1: 5 at risk, 1 event -> S=.8; t=2: 4 at risk, 1 event (+1 censored)
+        # -> S=.6; t=3: 2 at risk, 1 event -> S=.3; t=4 censored.
+        t, cdf = _kaplan_meier_cdf([1, 2, 2, 3, 4], [1, 1, 0, 1, 0])
+        np.testing.assert_allclose(t, [1, 2, 3])
+        np.testing.assert_allclose(cdf, [0.2, 0.4, 0.7])
+
+    def test_all_censored_is_empty(self):
+        t, cdf = _kaplan_meier_cdf([1.0, 2.0], [0, 0])
+        assert t.size == 0 and cdf.size == 0
+
+    @pytest.mark.parametrize("seed", range(5))
+    def test_matches_reference_with_ties_and_censoring(self, seed):
+        r = np.random.default_rng(seed)
+        obs = r.integers(0, 30, 400).astype(float) / 4  # many ties
+        ev = r.integers(0, 2, 400)
+        t, cdf = _kaplan_meier_cdf(obs, ev)
+        t_ref, cdf_ref = _km_cdf_reference(obs, ev)
+        np.testing.assert_array_equal(t, t_ref)
+        np.testing.assert_allclose(cdf, cdf_ref, rtol=1e-12, atol=0)
+
+    def test_tie_with_boundary_counts_as_observed(self):
+        # Baddeley & Gill / spatstat: a distance equal to the boundary
+        # distance is observed (d <= b), not censored.
+        from pointpats.distance_statistics import _km_estimate
+
+        dists = np.array([1.0, 2.0, 3.0])
+        dtb = np.array([1.0, 1.5, 5.0])
+        # obs = [1, 1.5, 3]; events = [1, 0, 1]
+        # t=1: 3 at risk, 1 event -> S=2/3; t=3: 1 at risk, 1 event -> S=0
+        np.testing.assert_allclose(
+            _km_estimate(dists, dtb, np.array([0.0, 1.0, 2.0, 3.0])),
+            [0.0, 1 / 3, 1 / 3, 1.0],
+        )
+
+    @pytest.mark.parametrize("edge_correction", ["km", "all"])
+    def test_g_km_ties_with_boundary(self, edge_correction):
+        # nnd = [1, 1, 4] and distance to boundary = [1, 1, 5] exactly, so the
+        # first two points tie with the boundary and must count as observed.
+        coords = np.array([[1.0, 5.0], [1.0, 6.0], [5.0, 5.0]])
+        support = np.array([0.0, 1.0, 2.0, 4.0])
+        res = g(
+            coords,
+            support=support,
+            hull=box(0, 0, 10, 10),
+            edge_correction=edge_correction,
+        )
+        values = res.km if edge_correction == "all" else res[1]
+        np.testing.assert_allclose(values, [0.0, 2 / 3, 2 / 3, 1.0])
+
+
+# ---------------------------------------------------------------------------
+# Agreement with spatstat (reference values in data/spatstat_reference.json,
+# generated by data/make_spatstat_reference.R)
+# ---------------------------------------------------------------------------
+
+import json  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+import pointpats.distance_statistics as _ds  # noqa: E402
+
+_SPATSTAT = json.loads(
+    (Path(__file__).parent / "data" / "spatstat_reference.json").read_text()
+)
+_R = np.array(_SPATSTAT["r"])
+
+
+def _spatstat_case(name):
+    c = _SPATSTAT["cases"][name]
+    coords = np.column_stack([c["x"], c["y"]])
+    window = shapely.Polygon(zip(c["window_x"], c["window_y"], strict=True))
+    # spatstat writes undefined values (e.g. J beyond where F reaches 1) as "NA".
+    ref = {
+        key: np.array([np.nan if x == "NA" else x for x in np.atleast_1d(v)], float)
+        for key, v in c.items()
+    }
+    return coords, window, ref
+
+
+@pytest.fixture
+def spatstat_pixels(monkeypatch):
+    """Make f()/j() use spatstat's Fest pixel centres as their test points,
+    so F is computed on exactly the same locations as the reference."""
+    _, _, ref = _spatstat_case("rectangle")
+    xx, yy = np.meshgrid(ref["pixel_xcol"], ref["pixel_yrow"])
+    pixels = np.column_stack([xx.ravel(), yy.ravel()])
+    monkeypatch.setattr(
+        _ds,
+        "poisson",
+        lambda hull, size=None, rng=None, **kw: pixels[:, None, :],  # noqa: ARG005
+    )
+    return pixels
+
+
+@pytest.mark.parametrize("window", ["rectangle", "lshape"])
+@pytest.mark.parametrize(
+    "field,key",
+    [("raw", "G_raw"), ("rs", "G_rs"), ("km", "G_km"), ("hanisch", "G_han")],
+)
+def test_g_matches_spatstat(window, field, key):
+    coords, poly, ref = _spatstat_case(window)
+    gall = g(coords, support=_R, hull=poly, edge_correction="all")
+    ours = getattr(gall, field)
+    # pointpats' rs is NaN beyond the erosion threshold; compare where defined.
+    defined = np.isfinite(ours)
+    assert defined.sum() >= 5
+    # spatstat's Hanisch estimate bins distances on its r grid and divides each
+    # bin by the eroded area at the bin edge; pointpats uses each distance's
+    # exact eroded area (the continuous form), hence 1e-5 for the rectangle.
+    # For polygonal windows spatstat's eroded.areas() rasterises the window
+    # (as.mask), overestimating the L-shape's eroded area by ~1% (39.17 vs an
+    # exact 38.84 at d = 0.1), so that case is only a loose consistency check.
+    atol = 1e-10
+    if field == "hanisch":
+        atol = 2e-3 if window == "lshape" else 1e-5
+    np.testing.assert_allclose(ours[defined], ref[key][defined], atol=atol)
+
+
+@pytest.mark.usefixtures("spatstat_pixels")
+@pytest.mark.parametrize(
+    "field,key",
+    [("raw", "F_raw"), ("rs", "F_rs"), ("km", "F_km"), ("cs", "F_cs")],
+)
+def test_f_matches_spatstat_on_its_pixels(field, key):
+    coords, poly, ref = _spatstat_case("rectangle")
+    fall = f(coords, support=_R, hull=poly, edge_correction="all")
+    # spatstat's cs bins distances on its r grid (width 1e-4) and divides each
+    # bin by the eroded area at the bin edge; pointpats uses each distance's
+    # exact eroded area, the continuous form of the same estimator. spatstat's
+    # Kaplan-Meier also bins observations on that grid; with ~245k pixels many
+    # share a bin, so its KM is approximate at the 1e-5 level.
+    atol = {"cs": 1e-5, "km": 5e-5}.get(field, 1e-10)
+    np.testing.assert_allclose(getattr(fall, field), ref[key], atol=atol)
+
+
+@pytest.mark.usefixtures("spatstat_pixels")
+@pytest.mark.parametrize(
+    "edge_correction,key", [("rs", "J_rs"), ("km", "J_km"), ("han", "J_han")]
+)
+def test_j_matches_spatstat_on_its_pixels(edge_correction, key):
+    coords, poly, ref = _spatstat_case("rectangle")
+    support, jvals = j(
+        coords, support=_R, hull=poly, edge_correction=edge_correction, truncate=False
+    )
+    expected = ref[key]
+    finite = np.isfinite(jvals) & np.isfinite(expected)
+    assert finite.sum() >= 5
+    # J inherits the binning differences of F km and F cs (see the F test).
+    atol = {"km": 1e-4, "han": 1e-4}.get(edge_correction, 1e-10)
+    np.testing.assert_allclose(jvals[finite], expected[finite], rtol=1e-8, atol=atol)
+
+
+def test_uncorrected_g_normalises_by_all_points():
+    # A support that stops short of the largest nearest-neighbour distance
+    # must not force G to 1 at its last value.
+    coords, poly, ref = _spatstat_case("rectangle")
+    short = _R[:6]  # up to r = 0.5 < max nnd
+    assert short[-1] < ref["max_nnd"]
+    _, gvals = g(coords, support=short, hull=poly, edge_correction=None)
+    np.testing.assert_allclose(gvals, ref["G_raw"][:6], atol=1e-10)
+
+
+@pytest.mark.usefixtures("spatstat_pixels")
+def test_uncorrected_f_normalises_by_all_test_points():
+    coords, poly, ref = _spatstat_case("rectangle")
+    short = _R[:6]
+    _, fvals = f(coords, support=short, hull=poly, edge_correction=None)
+    assert ref["F_raw"][5] < 0.9
+    np.testing.assert_allclose(fvals, ref["F_raw"][:6], atol=1e-10)
