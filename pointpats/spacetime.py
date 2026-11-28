@@ -12,7 +12,6 @@ __author__ = (
 
 __all__ = [
     "SpaceTimeEvents",
-    "knox",
     "mantel",
     "jacquez",
     "modified_knox",
@@ -177,110 +176,6 @@ class SpaceTimeEvents:
         # close open objects
         dbf.close()
         shp.close()
-
-
-def knox(s_coords, t_coords, delta, tau, permutations=99, debug=False):  # noqa: ARG001 - `debug` - unused function argument
-    """
-    Knox test for spatio-temporal interaction. :cite:`Knox:1964`
-
-    Parameters
-    ----------
-    s_coords        : array
-                      (n, 2), spatial coordinates.
-    t_coords        : array
-                      (n, 1), temporal coordinates.
-    delta           : float
-                      threshold for proximity in space.
-    tau             : float
-                      threshold for proximity in time.
-    permutations    : int, optional
-                      the number of permutations used to establish pseudo-
-                      significance (the default is 99).
-    debug           : bool, optional
-                      if true, debugging information is printed (the default is
-                      False).
-
-    Returns
-    -------
-    knox_result     : dictionary
-                      contains the statistic (stat) for the test and the
-                      associated p-value (pvalue).
-    stat            : float
-                      value of the knox test for the dataset.
-    pvalue          : float
-                      pseudo p-value associated with the statistic.
-    counts          : int
-                      count of space time neighbors.
-
-    Examples
-    --------
-    >>> import numpy as np
-    >>> import libpysal as lps
-    >>> from pointpats import SpaceTimeEvents, knox
-
-    Read in the example data and create an instance of SpaceTimeEvents.
-
-    >>> path = lps.examples.get_path("burkitt.shp")
-    >>> events = SpaceTimeEvents(path,'T')
-
-    Set the random seed generator. This is used by the permutation based
-    inference to replicate the pseudo-significance of our example results -
-    the end-user will normally omit this step.
-
-    >>> np.random.seed(100)
-
-    Run the Knox test with distance and time thresholds of 20 and 5,
-    respectively. This counts the events that are closer than 20 units in
-    space, and 5 units in time.
-
-    >>> result = knox(events.space, events.t, delta=20, tau=5, permutations=99)
-
-    Next, we examine the results. First, we call the statistic from the
-    results dictionary. This reports that there are 13 events close
-    in both space and time, according to our threshold definitions.
-
-    >>> result['stat'] == 13
-    True
-
-    Next, we look at the pseudo-significance of this value, calculated by
-    permuting the timestamps and rerunning the statistics. In this case,
-    the results indicate there is likely no space-time interaction between
-    the events.
-
-    >>> print("%2.2f"%result['pvalue'])
-    0.17
-    """
-    warn("This function is deprecated. Use Knox", FutureWarning, stacklevel=2)
-
-    # Do a kdtree on space first as the number of ties (identical points) is
-    # likely to be lower for space than time.
-
-    kd_s = cg.KDTree(s_coords)
-    neigh_s = kd_s.query_pairs(delta)
-    tau2 = tau * tau
-    ids = np.array(list(neigh_s))
-
-    # For the neighboring pairs in space, determine which are also time
-    # neighbors
-
-    d_t = (t_coords[ids[:, 0]] - t_coords[ids[:, 1]]) ** 2
-    n_st = sum(d_t <= tau2)
-
-    knox_result = {"stat": n_st[0]}
-
-    if permutations:
-        joint = np.zeros((permutations, 1), int)
-        for p in range(permutations):
-            np.random.shuffle(t_coords)
-            d_t = (t_coords[ids[:, 0]] - t_coords[ids[:, 1]]) ** 2
-            joint[p] = np.sum(d_t <= tau2)
-
-        larger = sum(joint >= n_st[0])
-        if (permutations - larger) < larger:
-            larger = permutations - larger
-        p_sim = (larger + 1.0) / (permutations + 1.0)
-        knox_result["pvalue"] = p_sim
-    return knox_result
 
 
 def mantel(
