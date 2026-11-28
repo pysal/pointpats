@@ -2,7 +2,6 @@
 *.pyc
 .rope*
 .idea/
-notebooks/.ipynb_checkpoints/
 .DS_Store
 .ipynb_checkpoints/
 *.bak
@@ -25,10 +24,13 @@ lib
 lib64
 __pycache__
 
-doc/_build
-doc/generated
-
+# documentation 
 docs/_build
 docs/generated
-
 docs/source/generated
+
+# coverage reporting artifacts
+.coverage
+.coverage.*
+coverage.xml
+*.cover
