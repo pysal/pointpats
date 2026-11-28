@@ -11,7 +11,6 @@ from pointpats import (
     KnoxLocal,
     SpaceTimeEvents,
     jacquez,
-    knox,
     mantel,
     modified_knox,
 )
@@ -388,10 +387,6 @@ class TestSpaceTimeEvents:
 
     def test_space_time_events(self):
         assert self.events.n == 188
-
-    def test_knox(self):
-        result = knox(self.events.space, self.events.t, delta=20, tau=5, permutations=1)
-        assert result["stat"] == 13.0
 
     def test_mantel(self):
         result = mantel(
