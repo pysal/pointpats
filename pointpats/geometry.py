@@ -4,13 +4,12 @@
 import warnings
 from functools import singledispatch
 
-import numpy
 import geopandas as gpd
+import numpy
+import scipy.spatial.distance as distance
 from libpysal.cg import alpha_shape_auto
 from libpysal.cg.kdtree import Arc_KDTree
 from scipy import spatial
-import scipy.spatial.distance as distance
-
 from shapely.geometry import Polygon
 
 __all__ = [
