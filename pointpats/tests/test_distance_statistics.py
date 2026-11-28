@@ -1220,7 +1220,9 @@ class TestKTranslate:
 
 
 class TestKDefault:
-    """Tests for k() called with edge_correction='all' — the all-three-corrections mode."""
+    """Tests for k() called with edge_correction='all'
+    — the all-three-corrections mode.
+    """
 
     @pytest.fixture
     def default_result(self, coords_and_poly):
@@ -1301,7 +1303,9 @@ class TestKDefault:
 
 
 class TestLDefault:
-    """Tests for l() called with edge_correction='all' — the all-three-corrections mode."""
+    """Tests for l() called with edge_correction='all'
+    — the all-three-corrections mode.
+    """
 
     @pytest.fixture
     def default_result(self, coords_and_poly):
