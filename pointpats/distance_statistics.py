@@ -134,7 +134,8 @@ def _prepare(coordinates, support, distances, metric, hull, edge_correction):
 
 def _hull_to_poly(hull_prepared):
     """Convert a prepared hull (bbox array, ConvexHull, or shapely geometry) to a
-    shapely polygon, required for boundary-distance computation in erosion correction."""
+    shapely polygon, required for boundary-distance computation in erosion correction.
+    """
     if isinstance(hull_prepared, shapely.Geometry):
         return hull_prepared
     if isinstance(hull_prepared, numpy.ndarray):
@@ -347,8 +348,8 @@ def f(
         _d, _ = tree.query(test_pts, k=1)
         test_dists = _d.squeeze()
 
-        area_W = poly.area
-        intensity = n / area_W
+        area_w = poly.area
+        intensity = n / area_w
         theo = 1.0 - numpy.exp(-intensity * numpy.pi * support**2)
 
         m = len(test_dists)
@@ -571,12 +572,11 @@ def g(
                     f" with the same number of rows as `coordinates` ({n}) or"
                     " 1 dimensional and contain the shortest distance from each point."
                 )
-        elif distances.ndim == 1:
-            if distances.shape[0] != coordinates.shape[0]:
-                raise ValueError(
-                    "Distances are not aligned with coordinates!"
-                    f" Expected ({coordinates.shape[0]},), received {distances.shape}"
-                )
+        elif distances.ndim == 1 and distances.shape[0] != coordinates.shape[0]:
+            raise ValueError(
+                "Distances are not aligned with coordinates!"
+                f" Expected ({coordinates.shape[0]},), received {distances.shape}"
+            )
         nnd = distances.squeeze()
     else:
         tree = _build_best_tree(coordinates, metric)
@@ -656,7 +656,8 @@ def g(
         if len(support) == 0:
             raise ValueError(
                 "No support values remain after clipping to the erosion threshold "
-                f"(max_radius={max_r:.4g}). Provide a support that starts below this value."
+                f"(max_radius={max_r:.4g}). "
+                "Provide a support that starts below this value."
             )
         g_values = numpy.zeros(len(support))
         for i, r in enumerate(support):
@@ -898,15 +899,16 @@ def k(
         * ``'border'``: reduced-sample (border) correction. Only points whose distance
           to the study window boundary exceeds r contribute as focal points.
           Alias for ``'erosion'``; the support is clipped to the erosion threshold.
-        * ``'isotropic'``: Ripley's exact isotropic correction. For each point i within r
-          of the boundary, w_i(r) = 2πr / arc_inside, where arc_inside is the
+        * ``'isotropic'``: Ripley's exact isotropic correction. For each point i within
+          r of the boundary, w_i(r) = 2πr / arc_inside, where arc_inside is the
           arc length of the circle of radius r centred at i that lies inside the
           window, computed exactly via shapely. Points fully inside get w_i = 1.
         * ``'translate'``: translation correction (Ohser & Stoyan 1981). For each pair
           (i, j) with d_ij ≤ r, the weight is area(W)² / area(W ∩ (W + h_ij))
           where h_ij = x_j − x_i. Pairs whose translation keeps W fully inside
           get weight area(W) (reducing to the uncorrected estimator).
-        * ``'erosion'``: identical to ``'border'`` (guard-point / eroded-window estimator).
+        * ``'erosion'``: identical to ``'border'``
+          (guard-point / eroded-window estimator).
         * ``'all'``: compute border, isotropic, and translate corrections and
           return a ``KEstResult`` named tuple with fields ``support``, ``theo``,
           ``border``, ``isotropic``, ``translate``.
@@ -1024,7 +1026,8 @@ def k(
         if len(support) == 0:
             raise ValueError(
                 "No support values remain after clipping to the erosion threshold "
-                f"(max_radius={max_r:.4g}). Provide a support that starts below this value."
+                f"(max_radius={max_r:.4g}). "
+                "Provide a support that starts below this value."
             )
 
         shapely_pts = shapely.points(coordinates[:, 0], coordinates[:, 1])

@@ -917,7 +917,10 @@ def _(points: GeoPandasBase) -> shapely.Point:
 
 
 @singledispatch
-def minimum_bounding_circle(points, **buffer_kw):
+def minimum_bounding_circle(
+    points,
+    **buffer_kw,  # noqa: ARG001  - unused function argument (needed for other single dispatch)
+):
     """
     Implements Skyum (1990)'s algorithm for the minimum bounding circle in R^2.
 
@@ -985,7 +988,10 @@ def minimum_bounding_circle(points, **buffer_kw):
 
 
 @minimum_bounding_circle.register
-def _(points: np.ndarray, **buffer_kw) -> tuple[tuple[float, float], float]:
+def _(
+    points: np.ndarray,
+    **buffer_kw,  # noqa: ARG001  - unused function argument (needed for other single dispatch)
+) -> tuple[tuple[float, float], float]:
     try:
         from numba import njit  # noqa: F401 `numba.njit` imported but unused
 
