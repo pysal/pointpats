@@ -77,6 +77,12 @@ include = ["pointpats", "pointpats.*"]
 line-length = 88
 lint.select = ["E", "F", "W", "I", "UP", "N", "B", "A", "C4", "SIM", "ARG"]
 
+[tool.ruff.lint.per-file-ignores]
+ "*__init__.py" = [
+    "F401",  # imported but unused
+    "F403",  # star import; unable to detect undefined names
+ ]
+
 [tool.coverage.run]
 source = ["./pointpats"]
 
@@ -89,7 +95,6 @@ exclude_lines = [
     "except ImportError",
 ]
 ignore_errors = true
-omit = ["pointpats/tests/*", "docs/conf.py"]
 
 [tool.pytest.ini_options]
 filterwarnings = [

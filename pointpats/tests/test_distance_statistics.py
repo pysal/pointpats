@@ -190,7 +190,9 @@ class TestGRS:
         coords, poly = coords_and_poly
         max_r, _ = max_radius(poly, points=coords, method="erosion_threshold")
         wide_support = np.linspace(0, max_r * 2, 40)
-        eroded_support, _ = g(coords, hull=poly, support=wide_support, edge_correction="rs")
+        eroded_support, _ = g(
+            coords, hull=poly, support=wide_support, edge_correction="rs"
+        )
         assert eroded_support[-1] <= max_r + 1e-12
         assert len(eroded_support) < len(wide_support)
 
@@ -349,6 +351,7 @@ class TestDefaultBehavior:
     def test_g_default_equals_none(self, coords_and_poly):
         coords, poly = coords_and_poly
         import warnings
+
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FutureWarning)
             s_def, v_def = g(coords, hull=poly)
@@ -359,6 +362,7 @@ class TestDefaultBehavior:
     def test_k_default_equals_none(self, coords_and_poly):
         coords, poly = coords_and_poly
         import warnings
+
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FutureWarning)
             s_def, v_def = k(coords, hull=poly)
@@ -369,12 +373,15 @@ class TestDefaultBehavior:
     def test_none_does_not_warn(self, coords_and_poly):
         coords, poly = coords_and_poly
         import warnings
+
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             g(coords, hull=poly, edge_correction=None)
             k(coords, hull=poly, edge_correction=None)
         fw = [w for w in caught if issubclass(w.category, FutureWarning)]
-        assert len(fw) == 0, f"Unexpected FutureWarnings: {[str(w.message) for w in fw]}"
+        assert len(fw) == 0, (
+            f"Unexpected FutureWarnings: {[str(w.message) for w in fw]}"
+        )
 
 
 class TestGDefault:
@@ -457,7 +464,9 @@ class TestGDefault:
         coords, poly = coords_and_poly
         support = np.linspace(0, 2, 12)
         result = g(coords, hull=poly, support=support, edge_correction="all")
-        _, han_explicit = g(coords, hull=poly, support=support, edge_correction="hanisch")
+        _, han_explicit = g(
+            coords, hull=poly, support=support, edge_correction="hanisch"
+        )
         np.testing.assert_allclose(result.hanisch, han_explicit)
 
 
@@ -683,21 +692,27 @@ class TestFDefault:
         coords, poly = coords_and_poly
         support = np.linspace(0, 2, 12)
         result = f(coords, hull=poly, support=support, rng=7, edge_correction="all")
-        _, rs_explicit = f(coords, hull=poly, support=support, edge_correction="rs", rng=7)
+        _, rs_explicit = f(
+            coords, hull=poly, support=support, edge_correction="rs", rng=7
+        )
         np.testing.assert_allclose(result.rs, rs_explicit)
 
     def test_km_matches_explicit_km_call(self, coords_and_poly):
         coords, poly = coords_and_poly
         support = np.linspace(0, 2, 12)
         result = f(coords, hull=poly, support=support, rng=7, edge_correction="all")
-        _, km_explicit = f(coords, hull=poly, support=support, edge_correction="km", rng=7)
+        _, km_explicit = f(
+            coords, hull=poly, support=support, edge_correction="km", rng=7
+        )
         np.testing.assert_allclose(result.km, km_explicit)
 
     def test_cs_matches_explicit_cs_call(self, coords_and_poly):
         coords, poly = coords_and_poly
         support = np.linspace(0, 2, 12)
         result = f(coords, hull=poly, support=support, rng=7, edge_correction="all")
-        _, cs_explicit = f(coords, hull=poly, support=support, edge_correction="cs", rng=7)
+        _, cs_explicit = f(
+            coords, hull=poly, support=support, edge_correction="cs", rng=7
+        )
         np.testing.assert_allclose(result.cs, cs_explicit)
 
 
@@ -948,7 +963,9 @@ class TestKErosion:
         coords, poly = coords_and_poly
         max_r, _ = max_radius(poly, points=coords, method="erosion_threshold")
         wide_support = np.linspace(0, max_r * 2, 40)
-        eroded_support, _ = k(coords, hull=poly, support=wide_support, edge_correction="erosion")
+        eroded_support, _ = k(
+            coords, hull=poly, support=wide_support, edge_correction="erosion"
+        )
         assert eroded_support[-1] <= max_r + 1e-12
         assert len(eroded_support) < len(wide_support)
 
@@ -1022,7 +1039,9 @@ class TestLErosion:
         rng = np.random.default_rng(7)
         coords = rng.uniform(0, 20, (300, 2))
         poly = shapely.box(0, 0, 20, 20)
-        support, lvals = l(coords, hull=poly, edge_correction="erosion", linearized=True)
+        support, lvals = l(
+            coords, hull=poly, edge_correction="erosion", linearized=True
+        )
         assert np.abs(lvals).max() < 1.5
 
 
@@ -1105,7 +1124,11 @@ class TestKIsotropic:
         support = np.linspace(0, 4, 10)
         _, k_tree = k(coords, hull=poly, support=support, edge_correction="isotropic")
         _, k_pd = k(
-            coords, hull=poly, support=support, distances=pdist, edge_correction="isotropic"
+            coords,
+            hull=poly,
+            support=support,
+            distances=pdist,
+            edge_correction="isotropic",
         )
         np.testing.assert_allclose(k_tree, k_pd, rtol=1e-10)
 
@@ -1165,7 +1188,11 @@ class TestKTranslate:
         support = np.linspace(0, 4, 10)
         _, k_tree = k(coords, hull=poly, support=support, edge_correction="translate")
         _, k_pd = k(
-            coords, hull=poly, support=support, distances=pdist, edge_correction="translate"
+            coords,
+            hull=poly,
+            support=support,
+            distances=pdist,
+            edge_correction="translate",
         )
         np.testing.assert_allclose(k_tree, k_pd, rtol=1e-10)
 
@@ -1193,7 +1220,9 @@ class TestKTranslate:
 
 
 class TestKDefault:
-    """Tests for k() called with edge_correction='all' — the all-three-corrections mode."""
+    """Tests for k() called with edge_correction='all'
+    — the all-three-corrections mode.
+    """
 
     @pytest.fixture
     def default_result(self, coords_and_poly):
@@ -1223,7 +1252,7 @@ class TestKDefault:
 
     def test_theo_equals_pi_r_squared(self, default_result):
         result, _ = default_result
-        np.testing.assert_allclose(result.theo, np.pi * result.support ** 2)
+        np.testing.assert_allclose(result.theo, np.pi * result.support**2)
 
     def test_border_nan_beyond_erosion_threshold(self, coords_and_poly):
         coords, poly = coords_and_poly
@@ -1274,7 +1303,9 @@ class TestKDefault:
 
 
 class TestLDefault:
-    """Tests for l() called with edge_correction='all' — the all-three-corrections mode."""
+    """Tests for l() called with edge_correction='all'
+    — the all-three-corrections mode.
+    """
 
     @pytest.fixture
     def default_result(self, coords_and_poly):
@@ -1298,7 +1329,9 @@ class TestLDefault:
         support = np.linspace(0, max_r * 0.9, 10)
         k_result = k(coords, hull=poly, support=support, edge_correction="all")
         l_result = l(coords, hull=poly, support=support, edge_correction="all")
-        np.testing.assert_allclose(l_result.isotropic, np.sqrt(k_result.isotropic / np.pi))
+        np.testing.assert_allclose(
+            l_result.isotropic, np.sqrt(k_result.isotropic / np.pi)
+        )
 
     def test_l_translate_is_sqrt_k_over_pi(self, coords_and_poly):
         coords, poly = coords_and_poly
@@ -1306,7 +1339,9 @@ class TestLDefault:
         support = np.linspace(0, max_r * 0.9, 10)
         k_result = k(coords, hull=poly, support=support, edge_correction="all")
         l_result = l(coords, hull=poly, support=support, edge_correction="all")
-        np.testing.assert_allclose(l_result.translate, np.sqrt(k_result.translate / np.pi))
+        np.testing.assert_allclose(
+            l_result.translate, np.sqrt(k_result.translate / np.pi)
+        )
 
     def test_linearized_theo_is_zero(self, coords_and_poly):
         coords, poly = coords_and_poly

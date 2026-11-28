@@ -4,13 +4,12 @@
 import warnings
 from functools import singledispatch
 
-import numpy
 import geopandas as gpd
+import numpy
+import scipy.spatial.distance as distance
 from libpysal.cg import alpha_shape_auto
 from libpysal.cg.kdtree import Arc_KDTree
 from scipy import spatial
-import scipy.spatial.distance as distance
-
 from shapely.geometry import Polygon
 
 __all__ = [
@@ -433,25 +432,28 @@ def prepare_hull(coordinates, hull=None):
 def max_radius(study_window, points=None, method="bbox", pct=0.25, min_core_nodes=0.5):
     """
     Calculates the maximum search radius for point to point distances, with specialized
-    handling for concave windows, point distance distributions, or border erosion constraints.
+    handling for concave windows, point distance distributions,
+    or border erosion constraints.
 
     Parameters:
     -----------
     study_window : geopandas.GeoDataFrame, shapely.geometry.Polygon, or numpy.ndarray
         The spatial geometry representing the study area.
     points : numpy.ndarray, optional
-        An (N, 2) array of point coordinates. Required for 'distance_pct' and 'erosion_threshold'.
+        An (N, 2) array of point coordinates. Required for 'distance_pct'
+        and 'erosion_threshold'.
     method : str, default 'bbox'
         Options:
-          'bbox'              : Half the length of the shortest side of the bounding box.
-          'distance_pct'      : A specified percentile of the pairwise distance distribution.
-          'erosion_threshold' : Max radius that guarantees a minimum number of core points.
+          'bbox' : Half the length of the shortest side of the bounding box.
+          'distance_pct' : A specified percentile of the pairwise distance distribution.
+          'erosion_threshold' : Max radius that guarantees a minimum number
+            of core points.
     pct : float, default 0.25
         The percentile (0.0 to 1.0) used when method='distance_pct'.
     min_core_nodes : int or float, default 0.5
-        Used when method='erosion_threshold'. If a float between 0.0 and 1.0, it is treated
-        as a percentage of the total points. If an integer > 1, it is the absolute minimum
-        number of target core points required.
+        Used when method='erosion_threshold'. If a float between 0.0 and 1.0, it is
+        treated as a percentage of the total points. If an integer > 1, it is the
+        absolute minimum number of target core points required.
 
     Returns:
     --------
@@ -505,7 +507,8 @@ def max_radius(study_window, points=None, method="bbox", pct=0.25, min_core_node
             target_count = min_core_nodes
         else:
             raise ValueError(
-                "min_core_nodes must be a percentage (float 0-1) or an absolute count (int > 1)."
+                "min_core_nodes must be a percentage (float 0-1) "
+                "or an absolute count (int > 1)."
             )
 
         if target_count > n_points:
@@ -513,7 +516,8 @@ def max_radius(study_window, points=None, method="bbox", pct=0.25, min_core_node
                 "Requested minimum core nodes exceeds the total number of points."
             )
 
-        # Vectorized optimization: Compute the shortest distance from EVERY point to the border
+        # Vectorized optimization: Compute the shortest distance
+        # from EVERY point to the border
         shapely_points = shapely.points(points[:, 0], points[:, 1])
         distances_to_border = shapely.distance(
             shapely_points, polygon_geometry.boundary
