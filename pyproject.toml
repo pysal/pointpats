@@ -89,7 +89,6 @@ exclude_lines = [
     "except ImportError",
 ]
 ignore_errors = true
-omit = ["pointpats/tests/*", "docs/conf.py"]
 
 [tool.pytest.ini_options]
 filterwarnings = [
