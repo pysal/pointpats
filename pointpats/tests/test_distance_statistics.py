@@ -1639,3 +1639,10 @@ def test_simulation_alignment_with_unsorted_support():
         support,
     )
     np.testing.assert_allclose(sim, [np.nan, 1.0, 3.0, 2.0])
+
+
+def test_ripley_test_zero_simulations_warns_and_returns_nan():
+    coords = np.random.default_rng(8).uniform(0, 10, (30, 2))
+    with pytest.warns(UserWarning, match="n_simulations must be positive"):
+        res = g_test(coords, hull=box(0, 0, 10, 10), n_simulations=0, n_jobs=1)
+    assert np.isnan(res.pvalue).all()
