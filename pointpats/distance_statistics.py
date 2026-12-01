@@ -1286,6 +1286,12 @@ def _ripley_test(
     if isinstance(coordinates, geopandas.GeoDataFrame | geopandas.GeoSeries):
         coordinates = shapely.get_coordinates(coordinates.geometry)
 
+    if edge_correction == "all":
+        raise ValueError(
+            "edge_correction='all' is not supported by the simulation tests; "
+            "pass a single edge correction instead."
+        )
+
     stat_function, result_container = _ripley_dispatch.get(calltype)
     core_kwargs = {
         "support": support,
@@ -1296,31 +1302,27 @@ def _ripley_test(
     hull = _prepare_hull(coordinates, hull)
     empty_space_points = None
 
-    if calltype in ("F", "J", "K", "L"):
-        core_kwargs["hull"] = hull
-        # amortize to avoid doing this every time
-        empty_space_points = poisson(coordinates, size=(1000, 1))
+    # Every statistic is evaluated on the same study window as the simulations.
+    core_kwargs["hull"] = hull
+
+    if calltype in ("F", "J"):
+        # Empty-space points are drawn once from the window and their
+        # distances reused across the observed pattern and all simulations.
+        empty_space_points = poisson(hull, size=(1000, 1))
 
         if distances is None:
-            # Note: We now use the original coordinates' tree to calculate the observed
-            # distance for the first time, as per the original logic flow.
             empty_space_distances, _ = _k_neighbors(tree, empty_space_points, k=1)
 
             if calltype == "F":
                 distances = empty_space_distances.squeeze()
-            else:  # calltype == 'J':
+            else:  # calltype == "J"
                 n_distances, _ = _k_neighbors(tree, coordinates, k=1)
                 distances = (n_distances.squeeze(), empty_space_distances.squeeze())
-        else:
-            pass
     core_kwargs.update(**kwargs)
 
     observed_support, observed_statistic = stat_function(
         coordinates, distances=distances, **core_kwargs
     )
-    # The original function passed the tree, but the wrapper functions expect
-    # coordinates. Corrected to pass coordinates, relying on stat_function to
-    # manage the tree internally.
 
     core_kwargs["support"] = observed_support
     n_observations = coordinates.shape[0]
@@ -1328,7 +1330,7 @@ def _ripley_test(
     # --- PARALLEL SIMULATION BLOCK ---
     if n_simulations <= 0:
         warnings.warn(
-            # "n_simulations must be positive. No simulations performed.",
+            "n_simulations must be positive. No simulations performed.",
             stacklevel=2,
         )
         simulations_array = numpy.empty((0, len(observed_support)))
@@ -1353,12 +1355,18 @@ def _ripley_test(
     if simulations_array.shape[0] == 0:
         pvalues = numpy.nan * numpy.ones_like(observed_support)
     else:
-        # Calculate how many simulations are as extreme as the observed statistic
-        pvalues_count = (simulations_array >= observed_statistic).sum(axis=0)
-
-        # Conservative p-value calculation
-        pvalues = (pvalues_count + 1) / (n_simulations + 1)
-        pvalues = numpy.minimum(pvalues, 1 - pvalues)
+        # Folded pseudo p-value: the smaller tail, counting ties in both.
+        # Simulations whose support was clipped (e.g. erosion corrections)
+        # are NaN beyond their range and are excluded bin by bin.
+        valid = numpy.isfinite(simulations_array)
+        n_valid = valid.sum(axis=0)
+        n_upper = ((simulations_array >= observed_statistic) & valid).sum(axis=0)
+        n_lower = ((simulations_array <= observed_statistic) & valid).sum(axis=0)
+        pvalues = (numpy.minimum(n_upper, n_lower) + 1) / (n_valid + 1)
+        # No p-value where there is nothing to compare: no valid simulations,
+        # or a non-finite observed statistic (e.g. J beyond where F reaches 1).
+        testable = (n_valid > 0) & numpy.isfinite(observed_statistic)
+        pvalues = numpy.where(testable, pvalues, numpy.nan)
     # --- END P-VALUE CALCULATION ---
 
     return result_container(
@@ -1602,14 +1610,14 @@ def j_test(
         if len(result_trunc.statistic) != len(result.statistic):
             warnings.warn(
                 f"requested {support} bins to evaluate the J function, but"
-                f" it reaches infinity at d={result[0][-1]:.4f}, meaning only"
-                f" {len(result[0])} bins will be used to characterize the J function.",
+                f" it is not finite from"
+                f" d={result.support[len(result_trunc.support)]:.4f}, meaning"
+                f" only {len(result_trunc.support)} bins will be used to"
+                " characterize the J function.",
                 stacklevel=2,
             )
-            return result_trunc
-
-    else:
-        return result
+        return result_trunc
+    return result
 
 
 def k_test(
@@ -1796,11 +1804,22 @@ def _run_one_ripley_simulation(
                 empty_distances.squeeze(),
             )
 
-    # 3. Calculate the Ripley statistic for the simulated pattern
-    # rep_support is ignored as we rely on observed_support
-    _, simulations_i = stat_function(random_i, **current_kwargs)
-
-    return simulations_i
+    # 3. Calculate the Ripley statistic for the simulated pattern on the
+    # observed support. Some corrections (rs/erosion) keep only the support
+    # values up to a pattern-dependent threshold; the values are placed in the
+    # bins of the support values that remain, and the others are NaN.
+    try:
+        sim_support, sim_values = stat_function(random_i, **current_kwargs)
+    except ValueError as e:
+        if "No support values remain" not in str(e):
+            raise
+        return numpy.full(len(observed_support), numpy.nan)
+    sim_values = numpy.asarray(sim_values, dtype=float)
+    if len(sim_values) == len(observed_support):
+        return sim_values
+    aligned = numpy.full(len(observed_support), numpy.nan)
+    aligned[numpy.isin(observed_support, sim_support)] = sim_values
+    return aligned
 
 
 def _truncate(support, realizations, *rest):
@@ -1812,5 +1831,5 @@ def _truncate(support, realizations, *rest):
         return (
             support[:first_inv],
             realizations[:first_inv],
-            *[r[:first_inv] if r is not None else None for r in rest],
+            *[r[..., :first_inv] if r is not None else None for r in rest],
         )

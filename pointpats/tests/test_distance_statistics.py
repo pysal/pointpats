@@ -1365,3 +1365,284 @@ class TestLDefault:
         result = l(coords, hull=poly, support=support, edge_correction="all")
         beyond = support > max_r
         assert np.all(np.isnan(result.border[beyond]))
+
+
+# ---------------------------------------------------------------------------
+# Simulation-based tests: f_test, g_test, j_test, k_test, l_test (gh-218)
+# ---------------------------------------------------------------------------
+
+from pointpats import f_test, g_test, j_test, k_test, l_test  # noqa: E402
+from pointpats.distance_statistics import (  # noqa: E402
+    FtestResult,
+    GtestResult,
+    JtestResult,
+    KtestResult,
+    LtestResult,
+    _truncate,
+)
+
+_N_SIMS = 9
+
+_TEST_CASES = (
+    [(f_test, FtestResult, ec) for ec in (None, "raw", "rs", "km", "cs")]
+    + [
+        (g_test, GtestResult, ec)
+        for ec in (None, "raw", "rs", "erosion", "km", "hanisch")
+    ]
+    + [(j_test, JtestResult, ec) for ec in (None, "un", "rs", "km", "han")]
+    + [
+        (k_test, KtestResult, ec)
+        for ec in (None, "border", "isotropic", "translate", "erosion")
+    ]
+    + [
+        (l_test, LtestResult, ec)
+        for ec in (None, "border", "isotropic", "translate", "erosion")
+    ]
+)
+
+
+@pytest.fixture
+def csr_unit_square():
+    bbox = np.array([0.0, 0.0, 1.0, 1.0])
+    return poisson(bbox, size=100, rng=218), bbox
+
+
+@pytest.mark.parametrize(
+    "test_func,result_type,edge_correction",
+    _TEST_CASES,
+    ids=[f"{fn.__name__}-{ec}" for fn, _, ec in _TEST_CASES],
+)
+@pytest.mark.filterwarnings("ignore:requested .* bins to evaluate the J function")
+def test_ripley_test_runs_and_shapes(
+    csr_unit_square, test_func, result_type, edge_correction
+):
+    coords, bbox = csr_unit_square
+    result = test_func(
+        coords,
+        hull=bbox,
+        edge_correction=edge_correction,
+        keep_simulations=True,
+        n_simulations=_N_SIMS,
+        n_jobs=1,
+    )
+    assert isinstance(result, result_type)
+    n_support = len(result.support)
+    assert n_support > 0
+    assert result.statistic.shape == (n_support,)
+    assert result.pvalue.shape == (n_support,)
+    assert result.simulations.shape == (_N_SIMS, n_support)
+    finite = np.isfinite(result.pvalue)
+    assert finite.any()
+    assert ((result.pvalue[finite] > 0) & (result.pvalue[finite] <= 1)).all()
+
+
+@pytest.mark.parametrize(
+    "test_func", [f_test, g_test, j_test, k_test, l_test], ids=lambda f: f.__name__
+)
+def test_ripley_test_without_kept_simulations(csr_unit_square, test_func):
+    coords, bbox = csr_unit_square
+    result = test_func(
+        coords, hull=bbox, n_simulations=_N_SIMS, n_jobs=1, edge_correction=None
+    )
+    assert result is not None
+    assert result.simulations is None
+
+
+@pytest.mark.parametrize(
+    "test_func", [f_test, g_test, j_test, k_test, l_test], ids=lambda f: f.__name__
+)
+def test_ripley_test_rejects_all(csr_unit_square, test_func):
+    coords, bbox = csr_unit_square
+    with pytest.raises(ValueError, match="edge_correction='all'"):
+        test_func(
+            coords, hull=bbox, edge_correction="all", n_simulations=_N_SIMS, n_jobs=1
+        )
+
+
+@pytest.mark.parametrize(
+    "test_func,stat_func,edge_correction",
+    [
+        (g_test, g, "rs"),
+        (g_test, g, "km"),
+        (g_test, g, "hanisch"),
+        (k_test, k, None),
+        (k_test, k, "isotropic"),
+        (k_test, k, "erosion"),
+        (l_test, l, "translate"),
+    ],
+)
+def test_ripley_test_observed_uses_hull(test_func, stat_func, edge_correction):
+    # Points occupy only the lower-left corner of a much larger window, so a
+    # statistic computed on the points' own convex hull differs markedly from
+    # one computed on the supplied window.
+    coords = poisson(np.array([0.0, 0.0, 0.5, 0.5]), size=60, rng=7)
+    window = box(0, 0, 1, 1)
+    result = test_func(
+        coords,
+        hull=window,
+        edge_correction=edge_correction,
+        n_simulations=_N_SIMS,
+        n_jobs=1,
+    )
+    expected_support, expected = stat_func(
+        coords, support=result.support, hull=window, edge_correction=edge_correction
+    )
+    np.testing.assert_allclose(result.support, expected_support)
+    np.testing.assert_allclose(result.statistic, expected)
+
+
+def test_j_test_truncation_shapes(csr_unit_square):
+    coords, bbox = csr_unit_square
+    n_bins = 40
+    with pytest.warns(UserWarning, match="bins to evaluate the J function"):
+        result = j_test(
+            coords,
+            support=n_bins,
+            hull=bbox,
+            edge_correction=None,
+            keep_simulations=True,
+            n_simulations=_N_SIMS,
+            n_jobs=1,
+        )
+    n_support = len(result.support)
+    assert n_support < n_bins + 1
+    assert result.statistic.shape == (n_support,)
+    assert result.pvalue.shape == (n_support,)
+    assert result.simulations.shape == (_N_SIMS, n_support)
+    assert np.isfinite(result.statistic).all()
+
+
+def test_truncate_slices_simulations_along_support_axis():
+    support = np.arange(5.0)
+    stat = np.array([1.0, 2.0, 3.0, np.inf, 5.0])
+    pvalue = np.arange(5.0)
+    sims = np.arange(15.0).reshape(3, 5)
+    s, st, p, sm = _truncate(support, stat, pvalue, sims)
+    np.testing.assert_array_equal(s, support[:3])
+    np.testing.assert_array_equal(st, stat[:3])
+    np.testing.assert_array_equal(p, pvalue[:3])
+    np.testing.assert_array_equal(sm, sims[:, :3])
+
+
+def test_pvalue_nan_where_observed_statistic_not_finite(monkeypatch):
+    # A stub statistic that is NaN/inf in some bins for the observed pattern
+    # only; simulations are finite everywhere. A non-finite observed value
+    # must not yield a (spuriously significant) p-value.
+    from pointpats import distance_statistics as ds
+
+    observed = poisson(np.array([0.0, 0.0, 1.0, 1.0]), size=30, rng=1)
+    support = np.linspace(0, 0.2, 5)
+
+    def stub(coordinates, support=None, distances=None, **kwargs):  # noqa: ARG001
+        values = np.full(5, 0.5)
+        if coordinates is observed:
+            values[2] = np.nan
+            values[4] = np.inf
+        return np.linspace(0, 0.2, 5), values
+
+    monkeypatch.setitem(ds._ripley_dispatch, "K", (stub, ds.KtestResult))
+    result = ds.k_test(
+        observed,
+        support=support,
+        hull=np.array([0.0, 0.0, 1.0, 1.0]),
+        edge_correction=None,
+        n_simulations=_N_SIMS,
+        n_jobs=1,
+    )
+    np.testing.assert_array_equal(
+        np.isnan(result.pvalue), [False, False, True, False, True]
+    )
+    np.testing.assert_allclose(result.pvalue[[0, 1, 3]], 1.0)
+
+
+def test_pvalue_counts_simulations_in_each_tail(monkeypatch):
+    # Observed above every simulation, below every one, tied with all, and a
+    # bin where every simulation is NaN.
+    from pointpats import distance_statistics as ds
+
+    observed = poisson(np.array([0.0, 0.0, 1.0, 1.0]), size=30, rng=2)
+    support = np.linspace(0, 0.3, 4)
+
+    def stub(coordinates, support=None, distances=None, **kwargs):  # noqa: ARG001
+        if coordinates is observed:
+            return np.linspace(0, 0.3, 4), np.array([2.0, 0.0, 1.0, 1.0])
+        return np.linspace(0, 0.3, 4), np.array([1.0, 1.0, 1.0, np.nan])
+
+    monkeypatch.setitem(ds._ripley_dispatch, "K", (stub, ds.KtestResult))
+    result = ds.k_test(
+        observed,
+        support=support,
+        hull=np.array([0.0, 0.0, 1.0, 1.0]),
+        edge_correction=None,
+        n_simulations=_N_SIMS,
+        n_jobs=1,
+    )
+    expected = [1 / (_N_SIMS + 1), 1 / (_N_SIMS + 1), 1.0, np.nan]
+    np.testing.assert_allclose(result.pvalue, expected)
+
+
+@pytest.mark.parametrize("test_func", [g_test, k_test], ids=lambda f: f.__name__)
+def test_ripley_test_detects_clustering(test_func):
+    # A strongly clustered pattern lies above every CSR simulation at short
+    # distances, so the smallest attainable p-value is reached there.
+    bbox = np.array([0.0, 0.0, 1.0, 1.0])
+    coords = cluster_poisson(bbox, size=100, n_seeds=3, cluster_radius=0.05, rng=218)
+    n_sims = 39
+    result = test_func(
+        coords,
+        hull=bbox,
+        support=np.linspace(0.01, 0.1, 10),
+        edge_correction=None,
+        keep_simulations=True,
+        n_simulations=n_sims,
+        n_jobs=1,
+    )
+    above_all = (result.statistic > result.simulations).all(axis=0)
+    assert above_all.any()
+    np.testing.assert_allclose(result.pvalue[above_all], 1 / (n_sims + 1))
+
+
+def test_j_test_warning_when_first_value_is_infinite(monkeypatch):
+    from pointpats import distance_statistics as ds
+
+    support = np.linspace(0.1, 1.0, 5)
+
+    def fake_ripley_test(*_args, **_kwargs):
+        stat = np.array([np.inf, 1.0, 1.0, 1.0, 1.0])
+        return ds.JtestResult(support, stat, np.full(5, 0.5), None)
+
+    monkeypatch.setattr(ds, "_ripley_test", fake_ripley_test)
+    coords = np.random.default_rng(8).uniform(0, 1, (20, 2))
+    with pytest.warns(UserWarning, match="bins to evaluate the J function"):
+        res = ds.j_test(coords, support=support, n_simulations=3, truncate=True)
+    assert len(res.support) == 0
+
+
+def test_simulation_alignment_with_unsorted_support():
+    """Clipped simulation values land in the bins of the support they keep."""
+    from pointpats import distance_statistics as ds
+
+    support = np.array([0.5, 0.1, 0.3, 0.2])
+
+    def clipping_stat(coords, support=None, **kwargs):  # noqa: ARG001
+        kept = support[support <= 0.35]
+        return kept, kept * 10
+
+    sim = ds._run_one_ripley_simulation(
+        "K",
+        20,
+        np.array([0.0, 0.0, 1.0, 1.0]),
+        clipping_stat,
+        "euclidean",
+        None,
+        {"support": support},
+        support,
+    )
+    np.testing.assert_allclose(sim, [np.nan, 1.0, 3.0, 2.0])
+
+
+def test_ripley_test_zero_simulations_warns_and_returns_nan():
+    coords = np.random.default_rng(8).uniform(0, 10, (30, 2))
+    with pytest.warns(UserWarning, match="n_simulations must be positive"):
+        res = g_test(coords, hull=box(0, 0, 10, 10), n_simulations=0, n_jobs=1)
+    assert np.isnan(res.pvalue).all()
