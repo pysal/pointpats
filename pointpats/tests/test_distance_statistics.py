@@ -245,18 +245,17 @@ class TestGRS:
         np.testing.assert_array_equal(s1, s2)
         np.testing.assert_array_equal(v1, v2)
 
-    def test_guard_semantics_exclude_boundary_points(self):
-        interior = np.array([[5.0, 5.0]])
-        boundary_adj = np.array([[0.05, 5.0]])
-        coords = np.vstack([interior, boundary_adj])
+    def test_guard_excludes_points_near_boundary(self):
+        # Two interior points 0.05 apart, and one point 0.05 from the edge whose
+        # nearest neighbour is far away. At r = 0.1 the edge point is not a
+        # focal point, so G_rs = 1, while the raw estimate counts it: 2/3.
+        coords = np.array([[5.0, 5.0], [5.0, 5.05], [0.05, 2.0]])
         poly = box(0, 0, 10, 10)
-
-        shapely_pts = shapely.points(coords[:, 0], coords[:, 1])
-        dtb = shapely.distance(shapely_pts, poly.boundary)
-        r = 0.1
-        guard = dtb > r
-        assert guard[0]
-        assert not guard[1]
+        support = np.array([0.0, 0.1])
+        _, rs = g(coords, hull=poly, support=support, edge_correction="rs")
+        _, raw = g(coords, hull=poly, support=support, edge_correction=None)
+        np.testing.assert_allclose(rs, [0.0, 1.0])
+        np.testing.assert_allclose(raw, [0.0, 2 / 3])
 
 
 class TestGKM:
@@ -1030,13 +1029,26 @@ class TestKErosion:
         np.testing.assert_array_equal(s1, s2)
         np.testing.assert_array_equal(v1, v2)
 
-    def test_guard_excludes_focal_points_near_boundary(self, coords_and_poly):
+    def test_matches_brute_force_guard_sum(self, coords_and_poly):
+        # K(r) = |W| / (|guard(r)| n) * sum over guard points i of
+        # #{j : d_ij < r}, where guard(r) holds the points more than r from the
+        # boundary; only those act as focal points.
         coords, poly = coords_and_poly
-        shapely_pts = shapely.points(coords[:, 0], coords[:, 1])
-        dtb = shapely.distance(shapely_pts, poly.boundary)
-        r = dtb.min() + 1e-6
-        guard = dtb > r
-        assert guard.sum() < len(coords)
+        # The support is clipped at the erosion threshold; check what remains.
+        support, kvals = k(
+            coords, hull=poly, support=np.linspace(0, 2, 9), edge_correction="erosion"
+        )
+        assert len(support) >= 5
+        n = len(coords)
+        d = spatial.distance.squareform(spatial.distance.pdist(coords))
+        np.fill_diagonal(d, np.inf)
+        dtb = shapely.distance(shapely.points(coords), poly.boundary)
+        expected = []
+        for r in support:
+            guard = dtb > r
+            assert 0 < guard.sum() < n or r == 0
+            expected.append(poly.area / (guard.sum() * n) * (d[guard] < r).sum())
+        np.testing.assert_allclose(kvals, expected, rtol=1e-12)
 
     def test_csr_k_approx_pi_r_squared(self):
         rng = np.random.default_rng(0)
@@ -2333,3 +2345,38 @@ class TestSharedTestPoints:
         assert seen[0] is not None
         for pts in seen[1:]:
             np.testing.assert_array_equal(pts, seen[0])
+
+
+def test_j_all_forwards_metric():
+    coords = np.random.default_rng(9).uniform(0, 10, (60, 2))
+    poly = box(0, 0, 10, 10)
+    support = np.linspace(0, 1.5, 6)
+    test_points = np.random.default_rng(10).uniform(0, 10, (500, 2))
+    kw = {"support": support, "hull": poly, "test_points": test_points}
+    res = j(coords, metric="cityblock", edge_correction="all", **kw)
+    g_res = g(
+        coords, metric="cityblock", support=support, hull=poly, edge_correction="all"
+    )
+    f_res = f(coords, metric="cityblock", edge_correction="all", **kw)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        expected = (1 - g_res.km) / (1 - f_res.km)
+    np.testing.assert_allclose(res.km, expected)
+
+
+def test_k_border_tree_and_precomputed_agree_on_ties():
+    # Unit lattice: many pairwise distances equal the support values exactly.
+    xs, ys = np.meshgrid(np.arange(1, 10), np.arange(1, 10))
+    coords = np.column_stack([xs.ravel(), ys.ravel()]).astype(float)
+    poly = box(0, 0, 10, 10)
+    support = np.array([0.0, 1.0, 1.5, 2.0])
+    _, k_tree = k(coords, support=support, hull=poly, edge_correction="border")
+    _, k_pre = k(
+        coords,
+        support=support,
+        distances=spatial.distance.pdist(coords),
+        hull=poly,
+        edge_correction="border",
+    )
+    np.testing.assert_allclose(k_tree, k_pre)
+    # Strict d < r: at r = 1 no lattice neighbour (all at distance >= 1) counts.
+    assert k_tree[0] == 0 and k_tree[1] == 0

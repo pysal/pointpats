@@ -921,10 +921,17 @@ def j(
 
         theo = numpy.ones(len(supp))
 
-        g_result = g(coords_arr, support=supp, hull=poly, edge_correction="all")
+        g_result = g(
+            coords_arr,
+            support=supp,
+            metric=metric_out,
+            hull=poly,
+            edge_correction="all",
+        )
         f_result = f(
             coords_arr,
             support=supp,
+            metric=metric_out,
             hull=poly,
             edge_correction="all",
             rng=rng,
@@ -1230,13 +1237,20 @@ def k(
             for i, r in enumerate(support):
                 guard = dist_to_boundary > r
                 n_guard = int(guard.sum())
-                if n_guard > 0:
+                if n_guard > 0 and r > 0:  # no pair has d < 0, so K(0) = 0
                     guard_coords = coordinates[guard]
+                    # Radius queries count d <= radius; querying just below r
+                    # counts d < r, matching every other K estimator here.
+                    r_open = numpy.nextafter(r, -numpy.inf)
                     if hasattr(tree, "query_radius"):  # sklearn KDTree / BallTree
-                        counts = tree.query_radius(guard_coords, r, count_only=True)
+                        counts = tree.query_radius(
+                            guard_coords, r_open, count_only=True
+                        )
                     else:  # scipy KDTree / Arc_KDTree
                         counts = numpy.asarray(
-                            tree.query_ball_point(guard_coords, r, return_length=True)
+                            tree.query_ball_point(
+                                guard_coords, r_open, return_length=True
+                            )
                         )
                     # Each guard point matches itself; subtract to get neighbours only.
                     k_values[i] = (area / (n_guard * n)) * (int(counts.sum()) - n_guard)
