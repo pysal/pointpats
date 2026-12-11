@@ -249,8 +249,11 @@ class RectangleM:
         title="Quadrat Count",
         show="counts",
         chi2_contrib=None,
+        *,
+        ax=None,
     ):
-        fig, ax = plt.subplots()
+        if ax is None:
+            _, ax = plt.subplots()
         ax.set_title(title)
 
         _scatter_points(ax, self.points)
@@ -288,7 +291,7 @@ class RectangleM:
             pc.set_array(chi2_contrib)
             pc.set_alpha(0.6)
             pc.set_facecolor(None)
-            plt.colorbar(pc, ax=ax, label="Chi-square contribution")
+            ax.figure.colorbar(pc, ax=ax, label="Chi-square contribution")
 
             for (cx, cy), v in zip(ann_xy, chi2_contrib, strict=True):
                 ax.text(cx, cy, f"{v:.2f}", ha="center", va="center")
@@ -445,8 +448,11 @@ class HexagonM:
         title="Quadrat Count",
         show="counts",
         chi2_contrib=None,
+        *,
+        ax=None,
     ):
-        fig, ax = plt.subplots()
+        if ax is None:
+            _, ax = plt.subplots()
         ax.set_title(title)
 
         _scatter_points(ax, self.points)
@@ -484,7 +490,7 @@ class HexagonM:
             pc.set_array(chi2_contrib)
             pc.set_alpha(0.6)
             pc.set_facecolor(None)
-            plt.colorbar(pc, ax=ax, label="Chi-square contribution")
+            ax.figure.colorbar(pc, ax=ax, label="Chi-square contribution")
 
             for (cx, cy), v in zip(ann_xy, chi2_contrib, strict=True):
                 ax.text(cx, cy, f"{v:.2f}", ha="center", va="center")
@@ -684,22 +690,38 @@ class QStatistic:
                 realizations + 1.0
             )
 
-    def plot(self, title="Quadrat Count", show="counts"):
+    def plot(self, title="Quadrat Count", show="counts", *, ax=None):
+        """Plot quadrat counts or chi-square contributions.
+
+        Parameters
+        ----------
+        title : str, optional
+            Title of the plot.
+        show : {"counts", "chi2"}, optional
+            Annotate each cell with its count or its chi-square contribution.
+        ax : matplotlib.axes.Axes, optional
+            Axes to draw on. If omitted, create a new figure and axes.
+
+        Returns
+        -------
+        matplotlib.axes.Axes
+            The axes containing the quadrat plot.
+        """
         if show == "counts":
-            ax, _cell_ids = self.mr.plot(title=title, show="counts")
+            ax, _cell_ids = self.mr.plot(title=title, show="counts", ax=ax)
             return ax
 
         if show == "chi2":
-            # get plotted ids
-            _, plotted_ids = self.mr.plot(title=title, show="counts")
-            plt.close()
+            plotted_ids = (cell_id for cell_id, _, _ in self.mr._iter_cells())
 
             contrib_map = dict(zip(self.cell_ids, self.chi2_contrib, strict=True))
             plotted_contrib = np.asarray(
                 [contrib_map.get(cid, np.nan) for cid in plotted_ids], dtype=float
             )
 
-            ax, _ = self.mr.plot(title=title, show="chi2", chi2_contrib=plotted_contrib)
+            ax, _ = self.mr.plot(
+                title=title, show="chi2", chi2_contrib=plotted_contrib, ax=ax
+            )
             return ax
 
         raise ValueError('show must be either "counts" or "chi2".')
