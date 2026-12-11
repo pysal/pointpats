@@ -1,6 +1,7 @@
 import math
 
 import geopandas as gpd
+import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 import scipy.stats
@@ -395,6 +396,20 @@ def test_qstatistic_plot_chi2_smoke(pts_simple):
     qs = m.QStatistic(pts_simple, shape="rectangle", nx=2, ny=2, realizations=0)
     ax = qs.plot(show="chi2")
     assert ax is not None
+
+
+@pytest.mark.parametrize("shape", ["rectangle", "hexagon"])
+@pytest.mark.parametrize("show", ["counts", "chi2"])
+def test_qstatistic_plot_on_supplied_axes(pts_simple, shape, show):
+    qs = m.QStatistic(pts_simple, shape=shape, nx=2, ny=2, lh=1)
+    fig, (ax, sibling) = plt.subplots(1, 2)
+    try:
+        assert qs.plot(show=show, ax=ax) is ax
+        assert ax.has_data()
+        assert not sibling.has_data()
+        assert len(fig.axes) == (3 if show == "chi2" else 2)
+    finally:
+        plt.close(fig)
 
 
 def test_qstatistic_plot_invalid_show(pts_simple):
