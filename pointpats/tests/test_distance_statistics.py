@@ -94,6 +94,17 @@ def test_cluster_normal_output():
     assert result.shape == (3, 50, 2)
 
 
+def test_cluster_normal_default_cov_per_replication():
+    samples = cluster_normal(square_hull, size=(20, 2), n_seeds=2, rng=42)
+
+    # Each cluster starts with its seed. With two seeds the default covariance
+    # is their squared distance, calculated separately for each replication.
+    second = samples[1]
+    cov = np.sum((second[0] - second[10]) ** 2)
+    explicit = cluster_normal(square_hull, cov=cov, size=(20, 2), n_seeds=2, rng=42)
+    np.testing.assert_allclose(second, explicit[1])
+
+
 def test_pairwise_count_kdtree_basic():
     # Create a square of 4 points within 1 unit distance of each other
     points = np.array([[0.0, 0.0], [0.0, 0.5], [0.5, 0.0], [0.5, 0.5]])

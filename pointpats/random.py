@@ -405,7 +405,7 @@ def cluster_normal(hull, cov=None, size=None, n_seeds=2, rng=None):
         - a scipy convex hull
     cov : float, int, or numpy.ndarray of shape (2,2)
         The covariance structure for clusters. By default, this is the squared
-        average distance between cluster seeds.
+        average distance between cluster seeds in each replication.
     size : tuple or int
         a tuple of (n_observations, n_replications), where the first number is the
         number of points to simulate in each replication and the second number is
@@ -440,8 +440,9 @@ def cluster_normal(hull, cov=None, size=None, n_seeds=2, rng=None):
     seeds = rng.integers(100_000, size=n_simulations)
     for i_replication in range(n_simulations):
         centers = poisson(hull, size=n_seeds, rng=seeds[i_replication])
-        if cov is None:
-            cov = spatial.distance.pdist(centers).mean() ** 2
+        replication_cov = (
+            spatial.distance.pdist(centers).mean() ** 2 if cov is None else cov
+        )
         clusters = numpy.array_split(result[i_replication], n_seeds)
         candidate_seeds = rng.integers(100_000, size=n_seeds)
         for i_cluster, center in enumerate(centers):
@@ -459,7 +460,7 @@ def cluster_normal(hull, cov=None, size=None, n_seeds=2, rng=None):
             candidates = normal(
                 hull,
                 center=center,
-                cov=cov,
+                cov=replication_cov,
                 size=n_in_cluster - 1,
                 rng=candidate_seeds[i_cluster],
             )
