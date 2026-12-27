@@ -75,6 +75,17 @@ class TestPointPattern:
         np.testing.assert_array_equal(knn[0], nn)
         np.testing.assert_array_almost_equal(knn[1], nnd)
 
+    @pytest.mark.parametrize("k", [1, 2])
+    def test_knn_coincident_points(self, k):
+        pp = PointPattern([[0, 0], [0, 0], [0, 0], [3, 4]])
+        neighbors, distances = pp.knn(k)
+
+        assert neighbors.shape == distances.shape == (4, k)
+        assert not np.any(neighbors == np.arange(4)[:, None])
+        assert np.all(neighbors < 3)
+        np.testing.assert_array_equal(distances[:3], 0)
+        np.testing.assert_array_equal(distances[3], 5)
+
     def test_point_pattern_knn_error(self):
         with pytest.raises(ValueError, match="k must be at least 1"):
             self.pp.knn(k=0)
