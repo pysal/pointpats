@@ -186,3 +186,12 @@ def test_params(sample_points):
     for r, e in zip(result, expected, strict=True):
         assert isinstance(r, np.float64)
         np.testing.assert_almost_equal(r, e, decimal=8)
+
+
+def test_ellipse_nearly_horizontal():
+    x = np.array([-2.0, 2.0, -2.0, 2.0])
+    y = 1e-10 * x + 1e-12 * np.array([-1.0, -1.0, 1.0, 1.0])
+    points = np.column_stack((x, y))
+    axes = ellipse(points)[:2]
+    expected = np.linalg.svd(points, compute_uv=False)
+    np.testing.assert_allclose(axes, expected, rtol=1e-10, atol=0)

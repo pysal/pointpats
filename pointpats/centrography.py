@@ -704,13 +704,17 @@ def _(
 
     den = 2 * xyw
     left = x2w - y2w
-    right = np.sqrt(left**2 + 4 * xyw**2)
+    right = np.hypot(left, den)
 
     if den == 0:
         theta1 = 0
         theta2 = np.pi / 2
-    else:
+    elif left >= 0:
+        # Rationalize the numerator that would subtract near-equal moments.
         theta1 = np.arctan(-(left + right) / den)
+        theta2 = np.arctan(den / (left + right))
+    else:
+        theta1 = np.arctan(den / (left - right))
         theta2 = np.arctan(-(left - right) / den)
 
     term1 = np.sum(w * (ym * np.cos(theta1) - xm * np.sin(theta1)) ** 2)
